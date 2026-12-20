@@ -1,0 +1,19 @@
+Engel — Third-party notices / 第三方组件说明
+
+随源码分发 / Included in the source tree
+Gentium Plus 6.101, Copyright (c) 2003–2022 SIL International.
+Reserved Font Names: Gentium and SIL. SIL Open Font License 1.1.
+The regular and bold fonts are embedded in frontend/css/gentium-*.css.
+Full copyright and license: frontend/css/GentiumPlus-OFL.txt.
+
+运行依赖 / Installed separately when running from source
+FastAPI (MIT), Uvicorn (BSD-3-Clause), Pydantic (MIT),
+FSRS (Open Spaced Repetition, MIT), HTTPX (BSD-3-Clause),
+pywebview (BSD-3-Clause). See uv.lock for the release-specific dependency graph.
+Windows desktop: CPython 3.12, pythonnet, clr_loader and Microsoft WebView2.
+
+便携构建 / Windows portable builds
+Refer to packaging/THIRD_PARTY.md in the source tree and the component list,
+notices, Python license and distribution metadata in the portable bundle.
+Third-party components remain under their own licenses. No course data,
+speech synthesis engine, voice model or generated speech is distributed here.

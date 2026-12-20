@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="paper">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Engel</title>
+  <link rel="stylesheet" href="/css/style.css">
+  <link rel="stylesheet" href="/css/reader.css">
+  <link rel="stylesheet" href="/css/gentium-regular.css">
+  <link rel="stylesheet" href="/css/gentium-bold.css">
+  <link rel="stylesheet" href="/css/folio.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="topbar">
+      <div class="topbar-brand-cluster">
+        <button class="brand-btn" data-nav="cover" title="返回封面" aria-label="Engel · 返回封面">
+          <span class="signature" aria-hidden="true"></span>
+        </button>
+      </div>
+
+      <nav class="topbar-nav" aria-label="主导航">
+        <button class="nav-btn active" data-nav="cover">扉页</button>
+        <button class="nav-btn" data-nav="study">训练</button>
+        <button class="nav-btn" data-nav="capture">录卡</button>
+        <button class="nav-btn" data-nav="library">词库</button>
+        <button class="nav-btn" data-nav="settings">设置</button>
+      </nav>
+
+      <div class="reader-tools">
+        <div id="lang-workspace-switcher" class="lang-pack-switcher" role="group" aria-label="切换语种空间"></div>
+        <button id="mute-toggle" class="text-btn" title="切换朗读与按键音效开关">🔊</button>
+        <button id="reading-toggle" class="text-btn" title="切换暖纸与夜读，更多主题见设置">◐ 夜读</button>
+      </div>
+    </header>
+
+    <main id="viewport" class="viewport"></main>
+
+    <div id="toast" class="toast" popover="manual" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <dialog id="app-modal" class="modal-dialog">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="modal-title">操作</h3>
+        <button id="modal-close" class="text-btn" aria-label="关闭">✕</button>
+      </div>
+      <div id="modal-body" class="modal-body"></div>
+    </div>
+  </dialog>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

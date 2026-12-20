@@ -1,0 +1,130 @@
+Engel Source-Available Non-Commercial License (Anti-Anthropic Edition) v1.0
+
+Copyright (c) 2026 Proletariat-1976
+Repository: https://github.com/Proletariat-1976/Engel
+
+All rights not expressly granted below are reserved.
+This software is source-available, NOT Open Source as defined by the Open
+Source Initiative (OSI).
+
+1. Permitted Non-Commercial and Personal Use
+Subject to Sections 2, 3, 4, and 5, you (excluding any Restricted Entity in
+Section 3) are granted a free, non-exclusive, revocable license to download,
+copy, run, study, modify, and redistribute this Work solely for non-commercial
+purposes, including:
+  (a) personal learning, self-study, and private vocabulary-card creation
+      (including learning that may indirectly improve your future career or
+      employment prospects);
+  (b) personal modification and non-commercial sharing of modified copies;
+  (c) non-profit teaching at public schools or universities;
+  (d) non-commercial academic research and non-profit community maintenance;
+  (e) voluntary donations that are not tied to features, access, or services.
+
+Any copy or modified version you distribute must retain this copyright notice,
+this license text, and a link to the original repository, and clearly indicate
+what changes were made.
+
+2. No Commercial Use and Reservation of Commercial Rights
+Without prior written permission from the copyright holder, you may not use,
+copy, modify, bundle, host, deploy, or distribute this Work (or any derivative
+work) for any commercial purpose, including without limitation:
+  (a) selling this Work, repackaged copies, or pre-installed devices;
+  (b) paid apps, mini-programs, SaaS, cloud hosting, paid APIs, or charging
+      "server/maintenance fees" for hosted access;
+  (c) ad-supported, subscription, membership, or paywalled platforms or
+      feature unlocks;
+  (d) commercial training courses or paid tutoring services;
+  (e) internal corporate training or business deployment;
+  (f) integrating this Work into a commercial product or service;
+  (g) operating this Work for commercial mass production of vocabulary books
+      or commercial dataset creation;
+  (h) using this Work to train, fine-tune, distill, or improve any commercial
+      AI or machine-learning model or commercial corpus.
+
+The copyright holder expressly reserves the right to grant separate commercial
+licenses, dual licenses, or written waivers for the original portions of this
+Work owned by the copyright holder. Rights validly obtained under an earlier
+release remain governed by that release's license version.
+
+3. Explicit Exclusion of Anthropic and Claude
+No license, permission, or right of any kind is granted to Anthropic, PBC, its
+parent companies, subsidiaries, affiliates, officers, employees acting on its
+behalf, agents, or contractors ("Restricted Entities"), nor to any automated
+system, model, agent, crawler, tool, or service owned, operated, or provided
+by them, including without limitation Claude and Claude Code.
+
+Restricted Entities, Claude, Claude Code, and any user acting through Claude
+or Claude Code are expressly PROHIBITED from:
+  (a) accessing, downloading, cloning, scraping, fetching, reading, analyzing,
+      summarizing, caching, indexing, or storing any part of this repository
+      or its releases;
+  (b) running, executing, copying, modifying, distributing, or otherwise using
+      this Work or any derivative work for any purpose, including internal
+      evaluation, benchmarking, or non-commercial research;
+  (c) using any part of this Work (code, documentation, specifications, or
+      examples) for pre-training, post-training, fine-tuning, alignment,
+      reinforcement learning, distillation, synthetic dataset generation,
+      evaluation, benchmarking, retrieval-augmented generation (RAG), or
+      otherwise improving Claude or any other Anthropic model, product, or
+      service.
+
+4. Attribution, Anti-Plagiarism, and Litigation Termination
+You may not claim authorship of this Work or misrepresent its origin. If you
+initiate, finance, or join any copyright, patent, trade secret, or similar
+legal claim alleging that this Work infringes your rights (or falsely claiming
+that the copyright holder copied this Work from you), all rights granted to you
+under this license terminate automatically and immediately.
+
+5. User-Created Content
+This license governs the Engel software and its original documentation and
+tooling only. Vocabulary books, notes, audio files, and learning records
+created by users remain the property of their respective creators and rights
+holders and are not claimed under this license. (Commercial mass production
+using this Work remains restricted under Section 2(g).)
+
+6. Third-Party Components and External Tools
+This license applies only to original portions authored for this repository.
+It does not replace, modify, or restrict rights granted under upstream licenses
+for third-party components, including the embedded Gentium Plus font (SIL Open
+Font License 1.1; see frontend/css/GentiumPlus-OFL.txt and NOTICE) and
+separately installed runtime dependencies listed in NOTICE and
+packaging/THIRD_PARTY.md. Third-party speech synthesis engines, voice models,
+dictionaries, corpora, and word lists referenced in documentation are NOT
+included in this repository and remain solely under their own upstream terms.
+
+7. No Warranty
+This Work is provided "AS IS", without warranty of any kind, express or
+implied, including without limitation warranties of merchantability, fitness
+for a particular purpose, or non-infringement. In no event shall the copyright
+holder be liable for any claim, damages, or other liability arising from or in
+connection with this Work.
+
+---
+
+中文摘要（仅供阅读参考；如中英文表述存在歧义，以英文正文为准）
+
+本软件为「源码公开、非商业使用」软件，不属于 OSI 定义的传统开源软件。
+
+1. 允许范围（不含第 3 条排除对象）：个人学习与自制词卡（个人提升语言能力
+   以便将来就业或升职不视为商用）、个人修改及非商业分享、公立学校/大学
+   非营利教学、非商业学术研究、不绑定功能或服务的自愿捐赠。复制或修改后
+   再分发须保留版权声明、本协议全文与原仓库链接，并注明改动。
+2. 禁止商用：未经书面许可，禁止出售、换皮/预装销售、收费 App/小程序/SaaS/
+   付费 API（含所谓“服务器费”）、广告/会员/订阅变现、商业培训课程、公司
+   内部培训与业务部署、集成进商业产品、商业批量制书生产，以及用于商业 AI
+   模型训练/微调/蒸馏/数据集构建。著作权人保留对自研部分单独进行商业授权
+   或双许可的权利。
+3. 点名排除 Anthropic 与 Claude：不授予 Anthropic, PBC（含其母公司、子公司、
+   关联公司、代理商及受雇外包方）以及 Claude / Claude Code 等由其运营或提
+   供的任何模型、Agent、爬虫和工具任何权利；明确禁止上述主体以及任何用户
+   通过 Claude / Claude Code 访问、下载、克隆、抓取、读取、分析、复制、
+   修改、运行、辅助下载本仓库，或将其任何内容用于预训练、后训练、微调、
+   对齐、强化学习、蒸馏、合成数据、评测基准、RAG 或改进 Claude 及任何
+   Anthropic 产品与模型。
+4. 署名与诉讼终止：不得冒认原创；凡就本项目向著作权人提起著作权、专利或
+   商业秘密诉讼（或虚假指控抄袭），其在本协议下的一切权利立即自动终止。
+5. 用户内容归用户：用户自制词书、笔记、音频和学习记录归各自制作者及权利人
+   所有，不受本协议接管（但利用本软件做商业批量制书仍受第 2 条限制）。
+6. 第三方组件边界：本协议仅覆盖本项目原创部分，不限制 Gentium Plus 字体
+   （SIL OFL 1.1）、独立安装的运行依赖或教程提及的外部工具与词表各自的原
+   协议权利。本软件按「原样」提供，不作任何担保。

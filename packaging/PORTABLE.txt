@@ -1,0 +1,31 @@
+Engel · Windows 10/11 x64 便携包
+
+1. 请将整个 ZIP 解压到本机可信、可写的短路径，例如 D:\Study。不要在压缩包内直接运行，
+   也不要解压到系统保护目录、网络共享或旧版本目录。保留所有子目录。
+2. 双击 Start.bat。不需要安装 Python、配置 PATH 或创建虚拟环境。程序使用随机的本机
+   回环端口。切换版本前先退出已打开的窗口。
+3. 首次启动时词库为空，请添加自己的词条或导入可信的 .vbook 词书。
+   学习记录保存在 data\ 下。移动或备份时，请完全退出再复制整个解压目录。
+   不要用新包覆盖已有目录。使用过的目录含个人数据，不要发给别人。
+4. 单独迁移时，在原档案中点「备份当前档案」，在新环境中填写新名字、选择 .vprofile，
+   点「恢复为新档案」并切换核对。只恢复自己的可信备份。文件含私人记录，未加密。
+
+可选工具
+在解压后的 Engel 文件夹内打开命令提示符。无需安装系统 Python：
+• 批量制作词包：runtime\python.exe -E -s -B -X utf8 -m tools.vbook_tool --help
+• 导入本地音频：runtime\python.exe -E -s -B -X utf8 -m app.audio.import_cache --help
+如附带 docs 目录，可参阅其中教程。教程里的 python 命令可换成上述随包解释器和参数。
+本包不含语音引擎、模型或音频文件。仅配置自己信任的外部程序。
+
+环境与排错
+• 桌面窗口需要 Microsoft Edge WebView2 Evergreen Runtime 和 .NET Framework（建议 4.8）。
+  两者通常已随 Windows 提供。此包只含 WebView2 接口 DLL，不含浏览器运行时或安装程序。
+  微软官方说明与下载：https://developer.microsoft.com/microsoft-edge/webview2/
+• 本包不附 Microsoft Visual C++ 运行库。若提示缺少 VCRUNTIME140.dll、VCRUNTIME140_1.dll
+  或 MSVCP140.dll，请从微软获取最新受支持的 Visual C++ v14 x64 运行库。
+  https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist
+• 若未出现窗口，双击 Debug.bat 查看控制台，并检查 data\user\startup_error.log（若有）。
+  如报 0x80131515，检查解压目录和文件来源是否可信及系统策略；不要关闭系统安全检查。
+  若需反馈，先从日志中移除个人信息及本地路径。
+
+许可说明见 NOTICE、THIRD_PARTY.md、NOTICES.txt 和 COMPONENTS.txt。

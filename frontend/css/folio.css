@@ -1,0 +1,115 @@
+/* Reader preferences are inherited by the application and previewed locally in settings. */
+:root,.type-proof {
+  --font-sans:var(--face-ui,"Segoe UI"),"Microsoft YaHei UI",system-ui,sans-serif;
+  --font-serif:var(--face-body,"Gentium Plus"),"Gentium Plus",Cambria,serif;
+  --word-face:var(--face-head,"Gentium Plus"),"Gentium Plus",Cambria,serif;
+  --translation:var(--face-chinese,"Microsoft YaHei UI"),"Microsoft YaHei",sans-serif;
+  --book:var(--font-serif);
+}
+.signature {display:inline-block;width:5.6rem;height:3.2rem;background:currentColor;
+  mask:var(--signature,url("engel-pen-bold.svg")) center/contain no-repeat}
+.brand-btn:hover {color:var(--pine)}
+.type-setting {display:grid;gap:1rem}
+.type-marks,.type-proof {display:flex;align-items:center;flex-wrap:wrap;gap:.6rem 1.5rem}
+.type-marks label {display:flex;align-items:center;gap:.5rem;cursor:pointer}
+.type-marks label:has(:checked) {color:var(--pine)}
+.type-marks [value=pen]~.signature {--signature:url("engel-pen-bold.svg")}
+.type-marks [value=arc]~.signature {--signature:url("engel-arc-bold.svg")}
+.fine [value=pen]~.signature {--signature:url("engel-pen.svg")}
+.fine [value=arc]~.signature {--signature:url("engel-arc.svg")}
+.type-proof {font:var(--reader-size,17px)/1.5 var(--font-sans);border-block:1px solid var(--rule);padding:.85rem 0;overflow-wrap:anywhere}
+.type-proof b {font:var(--word-weight,400) 2em/1.1 var(--word-face)}
+.type-proof div:is([lang=en],[lang=de]) {font:1.2em/1.5 var(--font-serif)}
+.type-proof [lang=zh-CN],.entry-gloss,.gloss-zh,.folio-translation,.lex-sheet .folio-sense h3 {font-family:var(--translation)}
+.type-setting [data-font-status]:empty {display:none}
+.type-setting .text-btn {font-size:.96rem}
+.type-setting .form-group {min-width:0}
+.type-setting .input,.type-setting select {width:100%}
+.ipa-text {font-family:"Gentium Plus",serif;font-weight:400}
+.encode-headword>span:first-child,.audio-head-info>strong,.lex-sheet .lex-head h2,.entry-hw,.relation-member strong,.relation-link {font-family:var(--word-face);font-weight:var(--word-weight,400)}
+.gloss-l2,.reveal-line,.sample-sentence .l2-line {font-family:var(--font-serif)}
+@media(max-width:510px){.brand-btn .signature{width:4rem;height:2.6rem}}
+
+/* Dictionary: the index and the reading column scroll independently. */
+body[data-view=library] .viewport {padding-block:1rem 2rem;width:min(94vw,1440px)}
+.folio-library.page-wrap {max-width:none;width:100%}
+.folio-library .dictionary {gap:.8rem}
+.folio-library h2 {margin:0;font:1.65rem/1.3 var(--book)}
+.folio-library .toolbar,.folio-library .toolbar-group {flex-wrap:wrap}
+.folio-library .toolbar-group {min-width:0}
+.folio-library .text-btn,.folio-library .inline-select,.folio-library .book-note,.folio-library .entry-actions .text-btn {font-size:.95rem}
+.folio-library #lib-search {width:min(15rem,80vw)}
+.folio-library #lib-book,#lib-personal {max-width:min(15rem,70vw);text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
+.folio-library .book-shelf {max-height:55vh;overflow:auto;padding:.8rem 0;border-block:1px solid var(--rule-strong)}
+.folio-library .book-shelf[hidden] {display:none}
+.folio-library .shelf-row {gap:.45rem 1.1rem}
+.shelf-row .shelf-title {display:flex;align-items:center;gap:.6rem;flex:1 1 14rem;overflow-wrap:anywhere;font-size:1.04rem}
+.shelf-row .book-fixed {font-size:.8rem;color:var(--sub);flex:none}
+.folio-library .shelf-row .checkbox-row {flex:0 0 auto;font-weight:400;color:var(--sub)}
+.folio-library .shelf-row:has([data-training]:checked) .checkbox-row {color:var(--pine);font-weight:600}
+.folio-library .shelf-row:has([data-pick]:checked) {background:color-mix(in srgb,var(--main) 6%,transparent)}
+.folio-library input[type=checkbox] {width:1.08rem;height:1.08rem;accent-color:var(--pine);flex:none}
+.folio-library .shelf-source {font-size:.87rem;overflow-wrap:anywhere}
+.folio-grid {display:grid;grid-template-columns:minmax(20rem,34%) minmax(0,1fr);height:clamp(25rem,calc(100dvh - 11.5rem),64rem);border-block:1px solid var(--rule-strong);min-width:0}
+.folio-index {display:grid;grid-template-rows:auto minmax(0,1fr) auto;min-height:0;min-width:0;border-right:1px solid var(--rule)}
+.folio-range,#lib-pagination,.folio-run {display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:.35rem .65rem;color:var(--muted);padding:.55rem .8rem;font-size:.89rem}
+.folio-range {border-bottom:1px solid var(--rule)}
+.folio-range strong {color:var(--text);font-weight:500;font-variant-numeric:tabular-nums}
+#lib-list-slot,#lib-reader {overflow:auto;min-height:0;scrollbar-width:thin;scrollbar-color:var(--rule-strong) transparent;scroll-padding-block:1rem}
+.folio-library .entry-item {display:grid;grid-template-columns:minmax(0,1fr) 2.2rem;flex:none;gap:0;padding:0;font-size:var(--reader-size,17px)}
+.index-select {display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:baseline;gap:.1em .75em;font:inherit;border:0;background:none;color:inherit;text-align:left;padding:.62em .85em;cursor:pointer;overflow-wrap:anywhere}
+.index-select:hover,.entry-item:has(.index-select[aria-current=true]) {background:color-mix(in srgb,var(--pine) 8%,transparent)}
+.index-select[aria-current=true] {box-shadow:inset 3px 0 var(--main)}
+.index-select .entry-hw {font-size:1.45em;line-height:1.17}
+.index-select .entry-gloss {grid-column:1/-1;font-size:.97em;line-height:1.5;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.index-select .entry-lang {font-size:.8em}
+.index-tools summary {cursor:pointer;color:var(--pine)}
+.index-tools>summary {font-size:.85rem;list-style:none;padding:1rem .2rem;text-align:center}
+.index-tools[open] {grid-column:1/-1;position:static;padding:0 .9rem .8rem}
+.entry-item:has(.index-tools[open]) .index-select {grid-column:1/-1;padding-right:2.8rem}
+.index-tools[open]>summary {position:absolute;top:0;right:0;width:2.2rem}
+.index-tools .entry-actions {margin:.55rem 0}
+#lib-pagination {border-top:1px solid var(--rule);padding:.42rem .6rem;gap:.2rem .4rem;font-variant-numeric:tabular-nums}
+#lib-pagination :is(button,select,input) {font:inherit;padding:.32rem .14rem}
+#lib-pagination input {border:none;background:var(--surface);color:var(--text);border-bottom:1px solid var(--rule-strong);text-align:center;width:3.4em;appearance:textfield}
+#lib-pagination input::-webkit-inner-spin-button {appearance:none}
+#lib-reader {padding:0 clamp(1.1rem,3.8vw,4.3rem) 2rem;min-width:0}
+.index-return {display:none}
+.lex-sheet {font-size:var(--reader-size,17px);max-width:47em;margin:auto;color:var(--text);line-height:1.6}
+.folio-run {font-size:.87em;padding:.85em 0;border-bottom:1px solid var(--rule);align-items:baseline}
+.folio-run>div,[data-sheet-actions] {display:inline-flex;align-items:center;flex-wrap:wrap;gap:.6rem}
+.folio-run .text-btn,[data-sheet-actions] .text-btn {font-size:1em;padding:0}
+.lex-sheet .lex-head {margin:1.07em 0 .12em}
+.lex-sheet .lex-head h2 {font-size:3.15em;line-height:1.07;letter-spacing:-.018em}
+.lex-sheet .ipa-text {font-size:1.22em;letter-spacing:normal}
+.lex-sheet .book-note,.lex-sheet .audio-btn,.lex-sheet .reading-notes {font-size:.95em}
+.folio-sense {display:grid;grid-template-columns:1.8em minmax(0,1fr);margin:1.65em 0}
+.folio-sense+.folio-sense {padding-top:1.4em;border-top:1px solid var(--rule)}
+.folio-no {font:italic 1.55em/1.18 var(--book);color:var(--main)}
+.lex-sheet .folio-sense h3 {font-size:1.26em;font-weight:600;line-height:1.52;margin:0 0 .22em}
+.folio-sense h3 em {font:italic 1em var(--font-serif);color:var(--main)}
+.folio-sense .gloss-l2 {font-size:1.22em;line-height:1.38;margin:.2em 0 .75em}
+.folio-example {margin:.65em 0 0;padding-left:.92em;border-left:2px solid var(--rule)}
+.folio-example div[lang] {font:1.24em/1.4 var(--font-serif)}
+.folio-example mark.answer-hl {color:var(--pine);background:none;font-weight:700;padding:0}
+.folio-example .audio-btn {font: .71em var(--font-sans)}
+.folio-translation {color:var(--muted);font-size:.99em;line-height:1.65}
+.lex-sheet .relation-display {font-size:1em;padding-top:.7em;margin-top:1em;border-top:1px solid var(--rule)}
+.lex-sheet .relation-member {font-size:1em}
+.lex-sheet .relation-heading,.lex-sheet .relation-caption,.lex-sheet .note-row dt,.lex-sheet .other-senses,.lex-sheet .relation-meta {font-size:.91em}
+.lex-sheet .relation-member strong,.lex-sheet .relation-link {font-size:1.2em}
+.folio-progress {margin:1em 0;color:var(--muted)}
+.folio-progress summary {cursor:pointer;color:var(--pine)}
+.library-reports {align-items:flex-start}
+#recall-stats:has([open]),#recall-stats[open] {flex-basis:100%}
+.folio-library :focus-visible,.type-setting :focus-visible {outline:2px solid var(--pine);outline-offset:-2px}
+@media(max-width:900px){
+  .folio-grid {grid-template-columns:minmax(0,1fr);height:clamp(21rem,calc(100dvh - 16rem),56rem)}
+  .folio-grid:not(.reading) #lib-reader,.folio-grid.reading .folio-index {display:none}
+  .index-return {display:block;padding:.5rem 0}
+  .folio-index {border-right:0}
+  #lib-reader {padding-inline:.35rem}
+  .lex-sheet .lex-head h2 {font-size:2.6em}
+  .folio-library .shelf-row .shelf-title {flex-basis:100%}
+}
+@media(max-width:510px){.folio-range span{display:none}.folio-sense{grid-template-columns:1.35em minmax(0,1fr)}.folio-example{padding-left:.5em}}

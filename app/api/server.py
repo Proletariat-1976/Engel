@@ -1,0 +1,816 @@
+"""FastAPI local HTTP server with startup token auth and static frontend serving."""
+
+from __future__ import annotations
+
+import secrets
+import sqlite3
+from pathlib import Path
+from typing import Any, Literal
+
+from fastapi import FastAPI, HTTPException, Request, Query
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from app import __version__
+from app.audio.manager import AudioManager
+from app.core.database import DatabaseManager
+from app.core.importer import build_ai_batch_prompt
+from app.api.catalog import register_catalog
+from app.api.placement import register_placement
+from app.core.models import AppSettings, EntrySource, EntryType, StudyFilter, StudyMode
+from app.core.quotes import load_quotes, pick_random_quote
+from app.core.scheduler import FSRSEngine, format_interval_human
+from app.core.progression import prior_state
+from app.core.practice import Practice, PracticeRequest, PracticeAction, PracticeRef
+from app.core.session import SessionManager
+from app.core.training import recent_recall
+from app.core.usages import bridge_gloss
+from app.paths import FRONTEND_DIR
+from app.plugins.registry import registry
+
+
+# ------------------------------------------------------------------
+# Request schemas
+# ------------------------------------------------------------------
+
+
+class Stage0CompleteReq(BaseModel):
+    card_id: str
+
+
+class HintReq(BaseModel):
+    question_id: str | None = None
+    chinese: bool = False
+    card_id: str
+    context_id: str | None = None
+    mode: str = "cloze"
+    next_hint_level: int = 1
+    is_retest: bool = False
+    retest_reason: str | None = None
+
+
+class SubmitReq(BaseModel):
+    question_id: str = Field(min_length=1,max_length=64)
+    submission_id: str = Field(min_length=1,max_length=64)
+    used_audio: bool = False
+    used_chinese: bool = False
+    used_text: bool = False
+    pasted: bool = False
+    card_id: str
+    context_id: str | None = None
+    mode: str = "cloze"
+    user_answers: list[str] = Field(default_factory=list)
+    hint_level: int = Field(default=0,ge=0,le=2)
+    ttfk_ms: int | None = None
+    active_duration_ms: int | None = None
+    was_idle: bool = False
+    attempt_number: int = 1
+    is_retest: bool = False
+    retest_reason: str | None = None
+    reveal: bool = False
+
+
+class AidReq(BaseModel):
+    card_id: str
+    question_id: str = Field(min_length=1,max_length=64)
+    aid: str
+
+
+class OverrideReq(BaseModel):
+    log_id: str
+    new_rating: int
+
+
+class SuspendReq(BaseModel):
+    suspended: bool
+
+
+class FamiliarityReq(BaseModel):
+    preset: str | None = None
+    custom_days: float | None = None
+
+
+class ContextInput(BaseModel):
+    sentence: str
+    target_form: str = ''
+    blank_answers: list[str] = Field(default_factory=list)
+    inflection_tier: int = 0
+    tense_hint: str | None = None
+    translation_zh: str = ""
+    translation_en: str = ""
+    collocation_hint: str = ""
+    valid_synonyms: list[str] = Field(default_factory=list)
+    synonym_notes: dict[str, str] = Field(default_factory=dict)
+    difficulty: int = 1
+    usage_id: str = ''
+    subgroup_id: str = ''
+
+
+class ExtraContextInput(ContextInput):
+    book_id: str | None = None
+
+
+class CreateEntryReq(BaseModel):
+    book_id: str | None = None
+    lang: str
+    entry_type: EntryType = "word_sense"
+    headword: str
+    sense_key: str = "custom"
+    pos: str = ""
+    root_entry_id: str | None = None
+    cefr_level: str = ""
+    ipa: str = ""
+    gloss_zh: str = ""
+    gloss_l2: str = ""
+    etymology_note: str = ""
+    cognates: list[str] = Field(default_factory=list)
+    morphology: dict[str, Any] = Field(default_factory=dict)
+    extra_fields: dict[str, Any] = Field(default_factory=dict)
+    contexts: list[ContextInput] = Field(default_factory=list)
+    skip_stage0: bool = False
+
+
+class SynonymAddReq(BaseModel):
+    context_id: str
+    synonym: str
+
+
+class AudioPrepareReq(BaseModel):
+    lang: str
+    text: str
+    kind: str = "sentence"
+
+
+class AudioCardCueReq(BaseModel):
+    card_id: str
+    context_id: str | None = None
+    target: str = "word"  # "word" | "sentence"
+
+
+class ImportPromptReq(BaseModel):
+    lang: str = "de"  # strictly single installed plugin code (e.g. "de" | "en")
+    words_text: str = ""
+
+
+class BookInput(BaseModel):
+    lang: str
+    title: str
+    id: str | None = None
+    enabled: bool = True
+    level: str = ''
+    study_mode: StudyMode | None = None
+
+
+class BookSelection(BaseModel):
+    lang: str
+    ids: list[str] = Field(min_length=1)
+
+
+class PersonalEdit(BaseModel):
+    fields: dict[str, str] = Field(default_factory=dict)
+    translations: dict[str, str] = Field(default_factory=dict)
+
+
+class RecognitionTurn(BaseModel):
+    card_id: str
+    question_id: str = Field(min_length=1,max_length=64)
+
+
+class RecognitionAction(RecognitionTurn):
+    action: Literal['flip','example']
+
+
+class RecognitionRating(RecognitionTurn):
+    submission_id: str = Field(min_length=1,max_length=64)
+    rating: int = Field(strict=True,ge=1,le=4)
+
+
+class MemberInput(BaseModel):
+    entry_source: EntrySource
+    entry_id: str
+    include: bool
+
+
+# ------------------------------------------------------------------
+# App factory
+# ------------------------------------------------------------------
+
+
+def create_app(
+    db: DatabaseManager | None = None,
+    session_token: str | None = None,
+    frontend_dir: Path | None = None,
+    audio_manager: AudioManager | None = None,
+) -> FastAPI:
+    from app.api.profiles import desktop_app
+    return desktop_app(_profile_app,db,session_token,frontend_dir,audio_manager)
+
+
+def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
+    database = db or DatabaseManager()
+    database.init_all()
+    sessions = SessionManager(database)
+    practice = Practice(database)
+    audio = audio_manager or AudioManager()
+    token = session_token or secrets.token_urlsafe(24)
+    fe_dir = frontend_dir or FRONTEND_DIR
+
+    app = FastAPI(title="Engel", version=__version__)
+    app.state.db = database
+    app.state.sessions = sessions
+    app.state.audio = audio
+    app.state.token = token
+
+    @app.middleware("http")
+    async def token_auth_middleware(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/") and path != "/api/health":
+            req_token = request.headers.get("X-Engel-Token")
+            if not req_token and path.startswith("/api/audio/stream/"):
+                req_token = request.query_params.get("t")
+            token_ok = False
+            if req_token:
+                try:
+                    token_ok = secrets.compare_digest(
+                        req_token.encode("utf-8"), token.encode("utf-8")
+                    )
+                except Exception:
+                    token_ok = False
+            if not token_ok:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "无效的本地会话令牌（X-Engel-Token）"},
+                )
+        return await call_next(request)
+
+    # ------------------------------------------------------------------
+    # Health & Cover
+    # ------------------------------------------------------------------
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"status": "ok", "app": "Engel", "version": __version__}
+
+    def _pick_single_lang(lang: str | None = None, langs: str | None = None) -> str:
+        settings = database.get_settings()
+        if lang and registry.has(lang.strip()):
+            return lang.strip()
+        if langs:
+            for item in langs.split(","):
+                code = item.strip()
+                if code and registry.has(code):
+                    return code
+        if settings.current_lang and registry.has(settings.current_lang):
+            return settings.current_lang
+        return registry.default_code()
+
+    @app.get("/api/cover")
+    def get_cover(lang: str | None = None, langs: str | None = None) -> dict[str, Any]:
+        settings = database.get_settings()
+        active_lang = _pick_single_lang(lang, langs)
+        quotes = load_quotes()
+        quote = pick_random_quote(category=settings.quote_category, quotes=quotes)
+        summary = sessions.get_queue_summary(lang=active_lang)
+        plugins_list = registry.list_plugins()
+        counts = {p['code']:database.count_entries_by_lang(str(p['code'])) for p in plugins_list}
+        _, scope_count = database.library_page(lang=active_lang, limit=1, study_only=True, include_suspended=False)
+
+        return {
+            "app_name": "Engel",
+            "profile": next(p for p in app.state.profiles.list() if p['id']==app.state.profile_id),
+            "version": __version__,
+            "current_lang": active_lang,
+            "quote": quote.model_dump() if quote else None,
+            "quote_categories": sorted({q.category for q in quotes}),
+            "single_quote": len(quotes) == 1,
+            "queue_summary": summary,
+            "total_entries": counts[active_lang],
+            "scope_count": scope_count,
+            "reading": database.reading_progress(active_lang),
+            "all_total_entries": sum(counts.values()),
+            "plugins": plugins_list,
+            "audio_status": audio.get_status(),
+            "settings_summary": {
+                "theme": settings.theme,
+                "current_lang": active_lang,
+                "active_langs": [active_lang],
+                "quote_category": settings.quote_category,
+                "german_ascii_grading": settings.german_ascii_grading,
+                "idle_timeout_sec": settings.idle_timeout_sec,
+                "audio_autoplay": settings.audio_autoplay,
+                "audio_speed": settings.audio_speed,
+                "sfx_enabled": settings.sfx_enabled,
+            },
+        }
+
+    @app.get("/api/quote/next")
+    def next_quote(exclude_id: str | None = None) -> dict[str, Any]:
+        settings = database.get_settings()
+        quote = pick_random_quote(category=settings.quote_category, exclude_id=exclude_id)
+        return {"quote": quote.model_dump() if quote else None}
+
+    # ------------------------------------------------------------------
+    # Study Session Flow
+    # ------------------------------------------------------------------
+
+    @app.get("/api/session/next")
+    def session_next(
+        lang: str | None = None,
+        langs: str | None = None,
+        force_cooldown_bypass: bool = False,
+        study_filter: StudyFilter = 'all',
+    ) -> dict[str, Any]:
+        active_lang = _pick_single_lang(lang, langs)
+        return sessions.next_item(lang=active_lang, force_cooldown_bypass=force_cooldown_bypass, study_filter=study_filter)
+
+    @app.post("/api/session/stage0/complete")
+    def stage0_complete(req: Stage0CompleteReq) -> dict[str, Any]:
+        try:
+            return sessions.complete_stage0(req.card_id)
+        except ValueError as exc:
+            status = 400 if "盲测" in str(exc) else 404
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+    @app.get("/api/session/stage0/card/{card_id}")
+    def stage0_card_preview(card_id: str) -> dict[str, Any]:
+        try:
+            return sessions.get_stage0_card_preview(card_id)
+        except ValueError as exc:
+            status = 400 if "盲测" in str(exc) else 404
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+    @app.post("/api/session/hint")
+    def session_hint(req: HintReq) -> dict[str, Any]:
+        try:
+            return sessions.request_hint(**req.model_dump())
+        except ValueError as exc:
+            status = 400 if "盲测" in str(exc) else 404
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+    @app.post('/api/session/aid')
+    def session_aid(req: AidReq):
+        try:
+            return sessions.mark_aid(**req.model_dump())
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from exc
+
+    @app.post("/api/session/submit")
+    def session_submit(req: SubmitReq) -> dict[str, Any]:
+        try:
+            return sessions.submit_answer(**req.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get('/api/session/queue')
+    def session_queue(lang: str | None = None, study_filter: StudyFilter = 'all'):
+        return sessions.get_queue_summary(lang=_pick_single_lang(lang, None), study_filter=study_filter)
+
+    @app.post('/api/session/recognition/action')
+    def recognition_action(req: RecognitionAction):
+        try:
+            return sessions.recognition_action(**req.model_dump())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post('/api/session/recognition/submit')
+    def recognition_submit(req: RecognitionRating):
+        try:
+            return sessions.submit_recognition(**req.model_dump())
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post('/api/practice/start')
+    def start_practice(req: PracticeRequest):
+        if not registry.has(req.lang):
+            raise HTTPException(400, '未安装该语种')
+        try:
+            return practice.start(req)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post('/api/practice/action')
+    def practice_action(req: PracticeAction):
+        try:
+            return practice.action(req)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.post("/api/review/override")
+    def review_override(req: OverrideReq) -> dict[str, Any]:
+        try:
+            return sessions.override_review_rating(req.log_id, req.new_rating)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # User Sovereignty Controls
+    # ------------------------------------------------------------------
+
+    @app.get('/api/cards/{card_id}/forecast')
+    def recall_forecast(card_id: str):
+        card = database.get_card(card_id)
+        if not card or card.card_type != 'concept_recall':
+            raise HTTPException(404, '找不到概念回忆卡')
+        engine = FSRSEngine(database.get_settings().desired_retention)
+        progress = prior_state(card, database.get_latest_review_log_for_card(card_id))
+        return {'forecast': engine.recall_forecast(card), 'has_example': bool(progress.get('example'))}
+
+    @app.post("/api/cards/{card_id}/suspend")
+    def card_suspend(card_id: str, req: SuspendReq) -> dict[str, Any]:
+        try:
+            return sessions.set_card_suspended(card_id, req.suspended)
+        except ValueError as exc:
+            status = 400 if "盲测" in str(exc) else 404
+            raise HTTPException(status_code=status, detail=str(exc)) from exc
+
+    @app.post("/api/cards/{card_id}/familiarity")
+    def card_familiarity(card_id: str, req: FamiliarityReq) -> dict[str, Any]:
+        try:
+            return sessions.set_card_familiarity(
+                card_id=card_id,
+                preset=req.preset,
+                custom_days=req.custom_days,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # Entries, Quick Capture, Extra Contexts & Synonyms
+    # ------------------------------------------------------------------
+
+    @app.get('/api/books')
+    def books(lang: str):
+        if not registry.has(lang):
+            raise HTTPException(400, '未安装该语种')
+        return database.book_catalog(lang)
+
+    @app.post('/api/books')
+    def save_book(req: BookInput):
+        if not registry.has(req.lang):
+            raise HTTPException(400, '未安装该语种')
+        try:
+            return {'id':database.save_book(req.lang,req.title,req.id,req.enabled,req.level,req.study_mode)}
+        except sqlite3.IntegrityError as exc:
+            raise HTTPException(400, '该语种已经有同名词书') from exc
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from exc
+
+    @app.post('/api/books/remove')
+    def remove_books(req: BookSelection):
+        try:
+            database.delete_books(req.ids, lang=req.lang)
+            return {'ok': True}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.patch('/api/entries/personal/{entry_id}')
+    def edit_personal(entry_id: str, req: PersonalEdit):
+        try:
+            return database.edit_personal(entry_id, req.fields, req.translations).model_dump()
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @app.delete('/api/books/{book_id}')
+    def remove_book(book_id: str):
+        try:
+            database.delete_book(book_id)
+            return {'ok':True}
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from exc
+
+    @app.put('/api/books/{book_id}/member')
+    def update_member(book_id: str, req: MemberInput):
+        try:
+            database.set_membership(book_id,req.entry_source,req.entry_id,req.include)
+            return {'ok':True}
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from exc
+
+    @app.get("/api/entries")
+    def list_entries(
+        lang: str | None = None,
+        q: str | None = None,
+        include_suspended: bool = True, book_id: str = '', level: str = '',
+        offset: int = Query(0,ge=0), limit: int = Query(50,ge=1,le=200), lemma_uid: str = '',
+        sense_uid: str = '',
+    ) -> dict[str, Any]:
+        rows, total = database.library_page(lang,q or '',include_suspended,book_id,level,offset,limit,
+                                            lemma_uid=lemma_uid,sense_uid=sense_uid,study_only=bool(sense_uid))
+        non_active_labels = {
+            "new": "未开始",
+            "encoded_pending_first_test": "待首测",
+            "suspended": "已封存",
+        }
+        prefs = database.get_settings()
+        for row in rows:
+            for c in row["cards"]:
+                if c['card_type'] == 'concept_recall':
+                    c['auto_stage2'] = prefs.auto_stage2_enabled
+                    c['bare_enabled'] = prefs.bare_cue_enabled and prefs.bare_cue_probability > 0
+                c["next_due_human"] = (
+                    format_interval_human(c.get("due_at"))
+                    if c["lifecycle_state"] == "active"
+                    else non_active_labels.get(c["lifecycle_state"], "—")
+                )
+        return {"items": rows, "total": total, "offset":offset, "limit":limit}
+
+    @app.get('/api/entries/{entry_source}/{entry_id}/relations')
+    def entry_relations(entry_source: EntrySource, entry_id: str, usage_id: str = '', dictionary: bool = False):
+        entry=database.get_entry(entry_source,entry_id)
+        if not entry:
+            raise HTTPException(404,'词条不存在')
+        notes = database.display_notes(entry, usage_id, dictionary=dictionary)
+        return {'groups':notes.pop('relation_groups'), **notes}
+
+    @app.patch('/api/entries/custom/{entry_id}')
+    def revise_entry(entry_id: str, patch: dict):
+        try:
+            return database.revise_entry(entry_id,patch).model_dump()
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from exc
+
+    @app.patch('/api/contexts/{context_id}')
+    def revise_context(context_id: str, patch: dict):
+        try:
+            return database.revise_context(context_id,patch).model_dump()
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from exc
+
+    @app.patch('/api/relations/{cluster_id}')
+    def revise_group(cluster_id: str, patch: dict):
+        try:
+            return database.relations.revise(cluster_id,patch)
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from exc
+
+    @app.get('/api/relations/pending-locks')
+    def pending_locks():
+        return {'items':database.relations.pending_locks()}
+
+    @app.post("/api/entries")
+    def create_entry(req: CreateEntryReq) -> dict[str, Any]:
+        if not registry.has(req.lang):
+            raise HTTPException(status_code=400, detail=f"暂不支持语种：{req.lang}")
+        if not req.headword.strip() or not bridge_gloss(req):
+            raise HTTPException(status_code=400, detail="词目与桥接释义不能为空")
+        payload = req.model_dump()
+        skip = payload.pop("skip_stage0", False)
+        try:
+            entry, card, reused = database.capture_entry(payload,req.book_id,skip)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "entry": entry.model_dump(),
+            "card": card.model_dump(),
+            "reused": reused,
+        }
+
+    @app.delete("/api/entries/{entry_id}")
+    def delete_entry(entry_id: str) -> dict[str, Any]:
+        card_ids = database.get_card_ids_for_custom_entry(entry_id)
+        try:
+            ok = database.delete_custom_entry(entry_id)
+        except ValueError as exc:
+            raise HTTPException(400,str(exc)) from exc
+        if not ok:
+            raise HTTPException(status_code=404, detail="未找到该自定义词条（内置种子词请使用封存踢出队列）")
+        sessions.purge_card_ids(card_ids)
+        return {"ok": True, "deleted_id": entry_id}
+
+    @app.post("/api/entries/{entry_source}/{entry_id}/contexts")
+    def add_context(
+        entry_source: EntrySource,
+        entry_id: str,
+        req: ExtraContextInput,
+    ) -> dict[str, Any]:
+        entry = database.get_entry(entry_source, entry_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="词条不存在")
+        try:
+            ctx = database.add_extra_context(entry_source, entry_id, req.model_dump(), book_id=req.book_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "context": ctx.model_dump()}
+
+    @app.post("/api/synonyms")
+    def add_synonym(req: SynonymAddReq) -> dict[str, Any]:
+        if not req.synonym.strip():
+            raise HTTPException(status_code=400, detail="近义词不能为空")
+        if not database.context_exists(req.context_id):
+            raise HTTPException(status_code=404, detail="目标例句不存在")
+        database.add_synonym_whitelist(req.context_id, req.synonym, source="user")
+        return {"ok": True}
+
+    # ------------------------------------------------------------------
+    # Zero-API-Key Batch Prompt & .txt / JSON Importer
+    # ------------------------------------------------------------------
+
+    @app.post("/api/import/prompt")
+    def import_prompt(req: ImportPromptReq) -> dict[str, Any]:
+        try:
+            return {
+                "prompt": build_ai_batch_prompt(lang=req.lang, words_text=req.words_text),
+            }
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    register_catalog(app, database)
+
+    # ------------------------------------------------------------------
+    # Settings, stats, backup and local audio
+    # ------------------------------------------------------------------
+
+    @app.get("/api/settings")
+    def get_settings() -> dict[str, Any]:
+        return database.get_settings().model_dump()
+
+    @app.put("/api/settings")
+    def update_settings(new_settings: AppSettings) -> dict[str, Any]:
+        if new_settings.current_lang and not registry.has(new_settings.current_lang):
+            raise HTTPException(status_code=400, detail=f"未安装该语种插件：{new_settings.current_lang}")
+        saved = database.save_settings(new_settings)
+        return saved.model_dump()
+
+    @app.get("/api/stats/summary")
+    def stats_summary(lang: str | None = None) -> dict[str, Any]:
+        active_lang = _pick_single_lang(lang, None)
+        return {
+            "lang": active_lang,
+            "queue_summary": sessions.get_queue_summary(lang=active_lang),
+            "error_tags": database.get_error_tag_stats(lang=active_lang),
+            "recall": recent_recall(database,active_lang),
+        }
+
+    @app.get("/api/backup/export")
+    def export_backup() -> dict[str, Any]:
+        return database.export_user_backup()
+
+    @app.post("/api/audio/prepare")
+    def audio_prepare(req: AudioPrepareReq) -> dict[str, Any]:
+        try:
+            res = audio.prepare_audio(
+                lang=req.lang,
+                text=req.text,
+                kind=req.kind if req.kind in ("word", "sentence") else "sentence",
+            )
+            res["url"] = f"/api/audio/stream/{res['lang']}/{res['filename']}?t={token}"
+            return res
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    register_placement(app, sessions, lambda lang, word: audio_prepare(
+        AudioPrepareReq(lang=lang, text=word, kind='word')))
+
+    @app.post('/api/practice/audio')
+    def practice_audio(req: PracticeRef):
+        try:
+            lang, word = practice.audio_target(req)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return audio_prepare(AudioPrepareReq(lang=lang, text=word, kind='word'))
+
+    @app.post("/api/audio/card-cue")
+    def audio_card_cue(req: AudioCardCueReq) -> dict[str, Any]:
+        """Zero-spoiler server-side audio cue lookup for an active card."""
+        card = database.get_card(req.card_id)
+        if card is None:
+            raise HTTPException(status_code=404, detail="卡片不存在")
+        entry = database.get_entry(card.entry_source, card.entry_id)
+        if entry is None:
+            raise HTTPException(status_code=404, detail="词条不存在")
+        if req.target == "sentence" and req.context_id:
+            ctx = next((c for c in entry.contexts if c.id == req.context_id), None)
+            from app.core import holdouts
+            if req.context_id.startswith(holdouts.PREFIX):
+                ctx = holdouts.lookup(database, card, database.study_entry(card.entry_source, card.entry_id),
+                                      resume_id=req.context_id)
+            if ctx is not None:
+                filled = ctx.sentence
+                for ans in ctx.blank_answers or [ctx.target_form]:
+                    filled = filled.replace("___", ans, 1)
+                text = filled
+                kind = "sentence"
+            else:
+                text = entry.headword
+                kind = "word"
+        else:
+            text = entry.headword
+            kind = "word"
+        return audio_prepare(AudioPrepareReq(lang=entry.lang, text=text, kind=kind))
+
+    @app.get("/api/audio/stream/{lang}/{filename}")
+    def audio_stream(lang: str, filename: str, request: Request) -> Response:
+        """Serve cached audio with RFC 9110 HTTP Range support for WebView2 seeking/replay."""
+        try:
+            path, media_type = audio.resolve_cache_file(lang, filename)
+            data = path.read_bytes()
+        except (ValueError, OSError, RuntimeError) as exc:
+            raise HTTPException(status_code=404, detail="音频文件不可用") from exc
+
+        total = len(data)
+        range_header = request.headers.get("range")
+        if range_header and range_header.startswith("bytes="):
+            if total == 0:
+                return Response(
+                    status_code=416,
+                    headers={"Content-Range": "bytes */0", "Accept-Ranges": "bytes"},
+                )
+            spec = range_header[6:].split(",")[0].strip()
+            if "-" not in spec:
+                return Response(
+                    status_code=416,
+                    headers={"Content-Range": f"bytes */{total}", "Accept-Ranges": "bytes"},
+                )
+            start_s, _, end_s = spec.partition("-")
+            try:
+                if not start_s and end_s:
+                    # Suffix byte range: bytes=-N -> last N bytes
+                    suffix_len = int(end_s)
+                    if suffix_len <= 0:
+                        return Response(
+                            status_code=416,
+                            headers={"Content-Range": f"bytes */{total}", "Accept-Ranges": "bytes"},
+                        )
+                    start = max(0, total - suffix_len)
+                    end = total - 1
+                elif start_s:
+                    start = int(start_s)
+                    end = int(end_s) if end_s else total - 1
+                else:
+                    return Response(
+                        status_code=416,
+                        headers={"Content-Range": f"bytes */{total}", "Accept-Ranges": "bytes"},
+                    )
+            except ValueError:
+                return Response(
+                    status_code=416,
+                    headers={"Content-Range": f"bytes */{total}", "Accept-Ranges": "bytes"},
+                )
+            if start < 0 or start >= total or end < start:
+                return Response(
+                    status_code=416,
+                    headers={"Content-Range": f"bytes */{total}", "Accept-Ranges": "bytes"},
+                )
+            end = min(end, total - 1)
+            chunk = data[start : end + 1]
+            return Response(
+                content=chunk,
+                status_code=206,
+                media_type=media_type,
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{total}",
+                    "Accept-Ranges": "bytes",
+                    "Content-Length": str(len(chunk)),
+                    "Cache-Control": "private, max-age=86400",
+                },
+            )
+        return Response(
+            content=data,
+            status_code=200,
+            media_type=media_type,
+            headers={
+                "Accept-Ranges": "bytes",
+                "Content-Length": str(total),
+                "Cache-Control": "private, max-age=86400",
+            },
+        )
+
+    @app.get("/api/audio/status")
+    def audio_status() -> dict[str, Any]:
+        return audio.get_status()
+
+    @app.get('/api/audio/guide')
+    def audio_guide() -> dict[str, str]:
+        guide = fe_dir.parent / 'docs' / '外部音频生成器下载与导入教程.md'
+        try:
+            return {'text': guide.read_text(encoding='utf-8')}
+        except (OSError, UnicodeError) as exc:
+            raise HTTPException(404, '本地教程缺失，请检查 docs 目录') from exc
+
+    # ------------------------------------------------------------------
+    # Frontend entry + static assets (injects random startup token safely)
+    # ------------------------------------------------------------------
+
+    @app.get("/", response_class=HTMLResponse)
+    def serve_index() -> HTMLResponse:
+        index_path = fe_dir / "index.html"
+        if not index_path.exists():
+            return HTMLResponse("<h1>Engel frontend not found</h1>", status_code=404)
+        html = index_path.read_text(encoding="utf-8")
+        injected = f'<meta name="engel-token" content="{token}">'
+        if "</head>" in html:
+            html = html.replace("</head>", f"  {injected}\n</head>", 1)
+        else:
+            html = injected + html
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    if (fe_dir / "css").exists():
+        app.mount("/css", StaticFiles(directory=str(fe_dir / "css")), name="css")
+    if (fe_dir / "js").exists():
+        app.mount("/js", StaticFiles(directory=str(fe_dir / "js")), name="js")
+
+    return app

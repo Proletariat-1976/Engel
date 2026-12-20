@@ -1,0 +1,272 @@
+import { api } from './api.js';
+import { esc } from './catalog.js';
+import { readingNotes } from './lexicon.js';
+import { sound } from './audio.js';
+import { answerReady, bindAnswerInput, inComposition } from './answer-input.js';
+
+// Own the practice DOM and keyboard handlers. Never reuse the scheduled study state.
+export async function practiceView({lang, bookId, exit, isCurrent, autoSizeInput, insertAtCursor, showToast}) {
+  const viewport = document.getElementById('viewport');
+  const root = document.createElement('section');
+  root.className = 'study-wrap practice';
+  viewport.replaceChildren(root);
+  const q = s => root.querySelector(s);
+  const language = lang === 'de' ? '德语' : '英文';
+  const modes = {
+    l2:['语境回忆', `看${language}释义，有例句时填空。`],
+    bare:['撤例句回忆', '只看释义，写出指定词或短语。'],
+    zh:['桥接释义', '看词书提供的译义想表达，有例句时填空。'],
+    forms:lang==='de' ? ['形态专项','练习名词冠词、复数或动词主干。'] : ['不规则变化','看动词原形，写出过去式和过去分词。'],
+  };
+  let config = {lang, book_id:bookId, scope:'studied', count:10, mode:'l2'};
+  let batch, index, correct, revealed, books;
+  const header = name => `<div class="stage-crumb"><span class="crumb-accent">${lang.toUpperCase()}　/　自由训练　/　${name}</span>
+    <button type="button" class="text-btn" data-exit>返回扉页 →</button></div>`;
+  function stopAudio() {
+    sound.stopSpeech();
+    sound.lastSpoken = null;
+  }
+  root.addEventListener('click', e => { if (e.target.closest('[data-exit]')) exit(); });
+  root.addEventListener('keydown', e => {
+    if (!isCurrent() || inComposition(e) || e.ctrlKey || e.metaKey || e.repeat) return;
+    const selector = e.altKey ? ({l:'[data-listen]', '2':'[data-listen]'})[e.key.toLowerCase()] :
+      ({'5':'[data-say-word]', '6':'[data-say-line]', '7':'[data-say-slow]'})[e.key];
+    const button = selector && q(selector);
+    if (button) { e.preventDefault(); button.click(); }
+  });
+  root.innerHTML = header('准备') + '<p>正在读取词书…</p>';
+  try {
+    ({books} = await api.books(lang));
+  } catch (err) {
+    if (isCurrent()) q('p').textContent = err.message;
+    return;
+  }
+  if (!isCurrent()) return;
+  if (!books.some(b=>b.id===bookId)) config.book_id='';
+
+  function setup() {
+    stopAudio();
+    root.innerHTML = `${header('练习设置')}
+      <form id="practice-form">
+        <h2>想怎么练？</h2>
+        <p class="book-note">不必等到复习日。只在本轮判分，不改变正式阶段、复习计划或每日新词额度。</p>
+        <fieldset><legend>练习方式</legend><div class="practice-modes">
+          ${Object.entries(modes).map(([key,[title,desc]])=>`<label><input type="radio" name="mode" value="${key}" ${config.mode===key?'checked':''}>
+            <span>${title}<small>${desc}</small></span></label>`).join('')}
+        </div></fieldset>
+        ${lang==='en' ? '<div class="book-note">语境回忆和撤例句回忆使用英文释义，标为中文教学的 A1 词条使用中文释义。</div>' : ''}
+        <div class="practice-choices">
+          <label>词书<select name="book_id" class="select"><option value="">当前勾选的词书</option>
+            ${books.map(b=>`<option value="${esc(b.id)}" ${config.book_id===b.id?'selected':''}>${esc(b.title)}${b.level?' · '+esc(b.level):''}${b.enabled?'':'（未勾选）'}</option>`).join('')}
+          </select></label>
+          <label>范围<select name="scope" class="select"><option value="studied">已练义项</option>
+            <option value="all" ${config.scope==='all'?'selected':''}>全部（含新词）</option></select></label>
+          <label>题数（1–50）<input name="count" class="input" type="number" min="1" max="50" required value="${config.count}"></label>
+        </div>
+        <div class="book-note">沿用词书的等级筛选，跳过封存和待补全项。单选一本书不会改变勾选状态。</div>
+        <div class="stage-footer"><span role="status" id="practice-status"></span>
+          <button type="submit" class="btn btn-primary">开始自由训练 <kbd>Enter</kbd></button></div>
+      </form>`;
+    const form=q('form'), button=q('[type=submit]');
+    form.oninput=()=>{q('#practice-status').textContent='';};
+    form.onsubmit=async e=>{
+      e.preventDefault();
+      if (button.disabled) return;
+      const data=Object.fromEntries(new FormData(form));
+      config={...data,lang,count:Number(data.count)};
+      const controls = form.querySelectorAll('input, select, button');
+      controls.forEach(c=>c.disabled=true);
+      const status=q('#practice-status');
+      status.textContent='正在选题…';
+      try {
+        batch=await api.startPractice(config);
+        if (!isCurrent()) return;
+        if (!batch.questions.length) {
+          status.textContent=(batch.skipped ? skipNote() : '当前范围无可练义项。')+
+            (config.scope==='studied'?' 试试「全部（含新词）」或更换词书。':' 请更换词书或练习方式。');
+          return;
+        }
+        index=correct=revealed=0;
+        question();
+      } catch(err) {status.textContent=err.message;}
+      finally {controls.forEach(c=>c.disabled=false);}
+    };
+    button.focus();
+  }
+
+  function skipNote() {
+    if (!batch.skipped) return '';
+    const reason = config.mode==='forms' ? '无适用词形' : `缺${language}释义`;
+    return `已跳过 ${batch.skipped} 项（${reason}）。`;
+  }
+
+  function verbPanel(item, result, answers) {
+    const base=result?.headword || item.form_prompt;
+    return `<div class="verb-panel">
+      <div class="verb-base">${esc(base)}</div>
+      <div class="verb-meaning">${result?.ipa?`<span class="ipa-text">${esc(result.ipa)}</span>　`:''}${esc(item.gloss)}</div>
+      <div class="verb-pair">${item.labels.map((label,i)=>{
+        const caption=`<span>${esc(label)}</span>`;
+        if(!result) return `<label class="form-field-box">${caption}
+          <input class="blank-input" type="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false"></label>`;
+        return `<div class="form-field-box">${caption}<strong>${esc(result.expected[i])}</strong>
+          ${result.verdict!=='exact' && answers[i]?`<small>你的输入　${esc(answers[i])}</small>`:''}</div>`;
+      }).join('')}</div>
+    </div>`;
+  }
+
+  function question() {
+    stopAudio();
+    const item=batch.questions[index], n=batch.questions.length;
+    const hasSentence=item.parts.some(part=>part.trim());
+    const blank=i=>`<input type="text" class="blank-input wide" aria-label="答案 ${i+1} / ${item.blanks}" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">`;
+    const bare=config.mode==='bare';
+    const content=config.mode==='forms' && lang==='en' ? verbPanel(item) : item.form_prompt ? `<div class="form-drill-prompt">${esc(item.form_prompt)}</div>
+      <div class="form-drill-grid">${item.labels.map((label,i)=>`<label class="form-field-box">${esc(label)}${blank(i)}</label>`).join('')}</div>` :
+      `<div class="cue-header${hasSentence?' cue-context':''}">
+        <div class="cue-meaning">${item.pos?`<span class="cue-pos">${esc(item.pos)}</span>`:''}${esc(item.gloss)}</div>
+        ${item.counts.some(c=>c>1)?`<div class="cue-subhint">${bare?`共 ${item.counts[0]} 词，保留空格`:'每空可输入完整短语，保留空格'}</div>`:''}
+       </div>
+       <div class="cloze-sentence">${item.parts.length ? item.parts.map((s,i)=>esc(s)+(i<item.blanks?blank(i):'')).join('') : blank(0)}</div>`;
+    root.innerHTML=`${header(`${modes[config.mode][0]}　·　${index+1} / ${n}`)}
+      <div class="book-note">不计入正式复习　·　可练 ${batch.available} 项，本轮 ${n} 题。${skipNote()}</div>
+      <form id="practice-answer" class="${bare?'practice-bare':''}">${content}
+        <div class="practice-char">${item.chars.map(ch=>`<button type="button" class="text-btn">${esc(ch)}</button>`).join('')}</div>
+        <div role="status" class="practice-hint"></div>
+        <div class="stage-footer">
+          <div class="stage-footer-left">
+            ${bare && item.lengths?.length?'<button type="button" class="text-btn" data-length>看词长</button>':''}
+            <button type="button" class="text-btn" data-hint>字母提示 <kbd>F1</kbd></button>
+            <button type="button" class="text-btn" data-listen title="播放目标词读音（F2 / Alt+L / Alt+2）">听发音 <kbd>F2</kbd></button>
+            <button type="button" class="text-btn" data-reveal hidden>直接揭晓</button></div>
+          <button type="submit" class="btn btn-primary" title="空着按 Enter 揭晓，填完按 Enter 提交"><span>揭晓</span> <kbd>Enter</kbd></button>
+        </div>
+      </form><button class="text-btn practice-reset">重新选题</button>`;
+    q('.practice-reset').onclick=setup;
+    const form=q('form'), inputs=[...form.querySelectorAll('input')], hint=q('.practice-hint');
+    const reveal=q('[data-reveal]'), label=q('[type=submit] span');
+    let active=inputs[0], busy=false, pendingHint=null;
+    for (const input of inputs) {
+      bindAnswerInput(input,lang);
+      input.oninput=()=>{
+        autoSizeInput(input);
+        const filled=inputs.filter(el=>el.value.trim()).length;
+        reveal.hidden=!filled;
+        label.textContent=!filled?'揭晓':filled===inputs.length?'提交':'下一空';
+      };
+      input.onfocus=()=>{
+        active.removeAttribute('data-active-blank');
+        active=input;
+        active.setAttribute('data-active-blank','');
+      };
+      input.onkeydown=e=>{
+        if(inComposition(e)) return;
+        if(e.key==='F1'){e.preventDefault();q('[data-hint]').click();}
+        if(e.key==='Enter' || e.code==='NumpadEnter'){
+          e.preventDefault();
+          if(!e.repeat) form.requestSubmit();
+        }
+      };
+    }
+    form.querySelectorAll('.practice-char button').forEach(b=>{
+      b.onmousedown=e=>e.preventDefault();
+      b.onclick=()=>{if(!busy) insertAtCursor(active,b.textContent);};
+    });
+    async function getHint() {
+      if(busy || pendingHint) return;
+      active.focus();
+      const request=pendingHint=api.practiceAction({round_id:batch.round_id,index,action:'hint',answers:[]});
+      try {
+        const result=await request;
+        if(isCurrent() && form.isConnected && pendingHint===request) hint.textContent=result.skeletons.join('　/　') || '暂无可用提示';
+      } catch(err) {if(isCurrent() && form.isConnected && pendingHint===request) showToast(err.message);}
+      finally {if(pendingHint===request) pendingHint=null;}
+    }
+    async function act(action) {
+      if(busy || !answerReady(inputs,showToast,action==='reveal')) return;
+      const answers=inputs.map(input=>input.value.trim());
+      if(!answers.some(Boolean)) action='reveal';
+      if(action==='answer' && answers.includes('')){
+        const next=answers.indexOf('',inputs.indexOf(active)+1);
+        inputs[next<0?answers.indexOf(''):next].focus();
+        return;
+      }
+      busy=true;
+      pendingHint=null;
+      inputs.forEach(input=>input.readOnly=true);
+      try {
+        const result=await api.practiceAction({round_id:batch.round_id,index,action,answers});
+        if(!isCurrent() || !form.isConnected) return;
+        if(result.retry) {
+          hint.textContent=`${result.title}　${result.detail}`;
+          active.focus(); active.select();
+        } else {
+          if(result.verdict==='exact') correct++;
+          if(result.verdict==='revealed') revealed++;
+          feedback(result,answers);
+        }
+      } catch(err) {if(isCurrent() && form.isConnected) showToast(err.message);}
+      finally {busy=false;inputs.forEach(input=>input.readOnly=false);}
+    }
+    form.onsubmit=e=>{e.preventDefault();act('answer');};
+    const lengthButton=q('[data-length]');
+    if(lengthButton) lengthButton.onclick=()=>{
+      hint.textContent=`词长　${item.lengths.join(' + ')} 个字符（不计空格和标点）`;
+      active.focus();
+    };
+    q('[data-hint]').onclick=getHint;
+    q('[data-listen]').onclick=()=>{
+      if (!isCurrent()) return;
+      active.focus();
+      sound.speakPracticeCue(batch.round_id, index);
+    };
+    reveal.onclick=()=>act('reveal');
+    active.focus();
+  }
+
+  function feedback(r,answers) {
+    stopAudio();
+    const exact=r.verdict==='exact', last=index+1===batch.questions.length;
+    const verb=config.mode==='forms' && lang==='en';
+    q('form').outerHTML=`<section class="reveal-note" aria-live="polite">
+      <div class="crumb-accent">${verb && r.verdict==='miss'?'词形有误':esc(r.title)}</div>
+      ${verb?verbPanel(batch.questions[index],r,answers):`<div class="lex-head"><h2>${esc(r.headword)}</h2><span>${esc(r.ipa)}　${r.pos ? esc(r.pos)+' · ' : ''}${esc(r.gloss_zh)}</span></div>`}
+      <div class="stage-footer-left">
+        <button class="audio-btn" data-say-word>单词 <kbd>5</kbd></button>
+        ${r.sentence?'<button class="audio-btn" data-say-line>整句 <kbd>6</kbd></button>':''}
+        <button class="audio-btn" data-say-slow>0.8× 慢放 <kbd>7</kbd></button>
+      </div>
+      ${r.gloss_l2?`<div class="gloss-l2">${esc(r.gloss_l2)}</div>`:''}
+      ${!verb && r.expected.join(' ')!==r.headword ? `<div>目标答案　${esc(r.expected.join('　/　'))}</div>`:''}
+      ${!verb && !exact && answers.some(Boolean) ? `<div class="book-note">你的输入　${esc(answers.join('　/　'))}</div>`:''}
+      ${!verb && r.detail?`<div>${esc(r.detail)}</div>`:''}
+      ${r.sentence?`<div class="reveal-line">${esc(r.sentence)}</div><div class="book-note">${esc(r.translation)}</div>`:''}
+      ${readingNotes(r)}
+      <div class="stage-footer"><span class="book-note">本题未写入学习记录</span>
+        <button class="btn btn-primary" data-continue>${last?'结束本轮':'下一题'} <kbd>Enter</kbd></button></div></section>`;
+    const next=q('[data-continue]');
+    const read=(options={})=>sound.speak(lang,r.sentence || r.headword,r.sentence?'sentence':'word',options);
+    q('[data-say-word]').onclick=()=>sound.speak(lang,r.headword,'word',{force:true});
+    if(r.sentence) q('[data-say-line]').onclick=()=>read({force:true});
+    q('[data-say-slow]').onclick=()=>read({force:true,speedOverride:.8});
+    if(sound.autoplay && !sound.muted) sound.scheduleAutoplay(170,()=>{
+      if(isCurrent() && next.isConnected) read();
+    });
+    next.onclick=()=>{if(last) finish();else {index++;question();}};
+    next.onkeydown=e=>{if(e.repeat && e.key==='Enter') e.preventDefault();};
+    // Keep Enter on Next without scrolling past the verdict on long comparisons.
+    next.focus({preventScroll:true});
+    q('.reveal-note').scrollIntoView({block:'start',behavior:'instant'});
+  }
+
+  function finish() {
+    stopAudio();
+    root.innerHTML=`${header('本轮结束')}<h2>完成 ${batch.questions.length} 题</h2>
+      <p>答对 ${correct}　·　未命中或词形有误 ${batch.questions.length-correct-revealed}　·　直接揭晓 ${revealed}</p>
+      <div class="book-note">仅统计本轮作答，正式复习时间和学习阶段未变。</div>
+      <div><button class="btn btn-primary practice-reset">再练一轮</button></div>`;
+    q('.practice-reset').onclick=setup;
+    q('.practice-reset').focus();
+  }
+  setup();
+}

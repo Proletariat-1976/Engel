@@ -1,0 +1,37 @@
+# Engel 运行说明
+
+## 源码运行
+
+以下命令在 Windows 10/11 x64 的 PowerShell 中执行，工作目录是完整源码根目录。使用可写的本地文件夹，避免在压缩包内、系统保护目录或其他安装的旧目录上直接运行。桌面窗口使用 [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) 和 .NET Framework（建议 4.8）；缺少系统运行库时参照 [便携版环境说明](packaging/PORTABLE.txt)。
+
+安装 [uv](https://docs.astral.sh/uv/) 后，在没有激活其他虚拟环境的新终端执行：
+
+```powershell
+Remove-Item Env:UV_PROJECT_ENVIRONMENT -ErrorAction SilentlyContinue
+uv sync --frozen --no-install-project
+.\.venv\Scripts\python.exe -E -s -B -X utf8 -m app.main
+```
+
+第一行仅清除本次终端可能继承的环境路径覆盖，不修改系统设置。项目使用 CPython 3.12 和根目录自己的 `.venv`。`uv.lock` 已随源码提供，无需重新解析依赖。这里直接从源码启动，不要只复制 `app` 或只安装 Python wheel；界面和离线教程还需要相邻的 `frontend` 和 `docs`。
+
+- 双击 `launch_engel.vbs` 静默启动；双击 `launch_engel.bat` 查看控制台。两者只读取项目内的虚拟环境，不自动安装软件。
+- 只需本地服务时运行 `.\launch_engel.bat --server-only`，用浏览器打开控制台打印的本机地址，按 Ctrl+C 退出。默认在 `127.0.0.1` 选择空闲端口，请勿转发到公网。不要同时启动多个服务写同一份数据。
+- 若启动失败，检查目录写权限和 `data/user/startup_error.log`（如有）。反馈问题前请移除路径、用户名和个人内容。
+
+## 本地数据
+
+首次运行创建 `data/user` 与 `data/lexicons`。前者保存档案和音频缓存，后者存放本地词库数据库。没有种子词、试用词包或引文文件也可启动。请不要将 `data` 加入版本库。
+
+在设置中备份当前档案，恢复时使用新名字并切换核对。`.vprofile` 是未加密的私人档案，不是分享用的 `.vbook`。需要完整迁移时先退出，再单独备份整个 `data` 目录；不要在新机器上直接沿用未检查的外部程序配置。
+
+音频为可选功能。各档案共用本机 `data/audio.json`，音频缓存按档案隔离。未配置时只查本地缓存。可在设置里关闭自动朗读，按键音效独立控制。详见 [音频教程](docs/外部音频生成器下载与导入教程.md) 和 [制书指南](docs/批量制作词包指南.md)。
+
+## 测试与打包
+
+```powershell
+.\.venv\Scripts\python.exe -E -s -B -X utf8 -m pytest -q -p no:cacheprovider
+.\build_portable.bat --check
+.\build_portable.bat --desktop
+```
+
+测试使用临时档案，不依赖已安装的语音程序。构建要求与运行源码不同，需匹配 [构建说明](packaging/README.md) 中核过的解释器及运行组件。只分发重新构建的空白 ZIP。第三方声明见 [NOTICE](NOTICE)。
