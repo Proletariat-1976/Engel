@@ -6,6 +6,12 @@ Reserved Font Names: Gentium and SIL. SIL Open Font License 1.1.
 The regular and bold fonts are embedded in frontend/css/gentium-*.css.
 Full copyright and license: frontend/css/GentiumPlus-OFL.txt.
 
+Engel Byline (subset of LXGW WenKai GB 1.522, renamed, WOFF2) and
+Engel Folio (subset of Noto Serif SC 2.02, renamed, fixed weight 400, WOFF2).
+Both subsets are distributed under SIL Open Font License 1.1.
+Full copyright and licenses: frontend/css/EngelByline-OFL.txt and
+frontend/css/EngelFolio-OFL.txt.
+
 运行依赖 / Installed separately when running from source
 FastAPI (MIT), Uvicorn (BSD-3-Clause), Pydantic (MIT),
 FSRS (Open Spaced Repetition, MIT), HTTPX (BSD-3-Clause),

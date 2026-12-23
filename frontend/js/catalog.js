@@ -6,6 +6,13 @@ export function esc(str) {
     .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
+const firstText = (...values) => values.find(value => typeof value === 'string' && value.trim())?.trim() || '';
+
+// Display fallback is deliberately broader than the bridge required to study a card.
+export const displayGloss = entry => firstText(entry.gloss_en, entry.extra_fields?.gloss_en,
+  entry.gloss_bridge, entry.gloss_zh, entry.gloss_l2);
+export const displayTranslation = example => firstText(example.translation_en, example.translation_zh, example.translation);
+
 function readPackage(file) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -17,7 +24,7 @@ function readPackage(file) {
 
 // Keep the original payload and the server's choices together. Discard late reads
 // or previews after edits, even when the user switches back to the same book.
-export function bindBatch({ lang, showToast, study, browse }) {
+export function bindBatch({ lang, showToast, study, browse, renderNotes }) {
   const byId = id => document.getElementById(id);
   const raw = byId('imp-raw-text');
   const book = byId('capture-book');
@@ -32,6 +39,8 @@ export function bindBatch({ lang, showToast, study, browse }) {
   const preview = byId('btn-imp-preview');
   let vbook = null;
   let revision = 0;
+  let sourceOption;
+  let ordinaryTarget = book.value;
 
   function invalidate() {
     revision++;
@@ -40,6 +49,18 @@ export function bindBatch({ lang, showToast, study, browse }) {
   }
   function setPackage(data) {
     vbook = data;
+    if (vbook && !sourceOption) {
+      ordinaryTarget = book.value;
+      const label = book.selectedOptions[0]?.text || '个人词本';
+      sourceOption = new Option(`按包来源处理（认读自动选册；默写到 ${label}）`, '', false, true);
+      book.prepend(sourceOption);
+      sourceOption.selected = true;
+    } else if (!vbook && sourceOption) {
+      const selected = sourceOption.selected;
+      sourceOption.remove();
+      sourceOption = null;
+      if (selected) book.value = ordinaryTarget;
+    }
     raw.disabled = !!vbook;
     raw.placeholder = vbook ? '已选择 .vbook 词书包。清空后可改为粘贴文本。' : placeholder;
     if (vbook) raw.dataset.package = 'true';
@@ -76,22 +97,27 @@ export function bindBatch({ lang, showToast, study, browse }) {
     } catch (err) { showToast(`读取文件失败：${err.message}`); }
   };
 
-  async function runPreview() {
+  async function runPreview(reviseFields = false) {
     if (!vbook && !raw.value.trim()) return showToast('请粘贴词表或选择文件');
     const current = ++revision;
+    const choice = book.value;
     const data = {
       default_lang: lang, raw_text: vbook ? '' : raw.value,
-      book_id: book.value, domain: domain.value.trim(), level: level.value,
+      book_id: choice || ordinaryTarget, domain: domain.value.trim(), level: level.value,
       ...(vbook ? { vbook } : {}),
+      ...(vbook && !choice ? {prefer_package_target:true} : {}),
+      ...(reviseFields === true ? {revise_fields:true} : {}),
     };
-    const valid = () => slot.isConnected && revision === current && language.value === lang && book.value === data.book_id &&
+    const valid = () => slot.isConnected && revision === current && language.value === lang && book.value === choice &&
       domain.value.trim() === data.domain && level.value === data.level && raw.value === data.raw_text;
     preview.disabled = true;
     slot.innerHTML = '<p class="book-note">正在匹配本地义项…</p>';
     try {
       const res = await api.previewBatchImport(data);
       if (!valid()) return;
-      renderPreview(slot, res, book.selectedOptions[0].text, async (selections, skipStage0) => {
+      const target = res.target_book;
+      const title = target ? `${target.action === 'restore' ? '恢复原册：' : target.action === 'create' ? '新建：' : ''}${target.title}` : book.selectedOptions[0].text;
+      renderPreview(slot, res, title, renderNotes, async (selections, skipStage0) => {
         if (!valid()) return invalidate();
         const panel = book.closest('.page-wrap');
         panel.inert = true;
@@ -99,14 +125,14 @@ export function bindBatch({ lang, showToast, study, browse }) {
           const out = await api.commitBatchImport({ ...data, selections, fingerprint: res.fingerprint,
             skip_duplicates: true, skip_stage0: skipStage0 });
           if (!valid()) return;
-          const summary = `新建 ${out.imported_count} · 新关联 ${out.linked_count} · 更新 ${out.updated_count} · 补充例句 ${out.added_examples} · 退休 ${out.retired_examples || 0} · 恢复 ${out.restored_examples || 0} · 冲突未导入 ${out.blocked_count || 0} · 待补全 ${out.pending_count} · 错误 ${out.error_count}`;
+          const summary = `新建 ${out.imported_count} · 新关联 ${out.linked_count} · 更新 ${out.updated_count} · 补充例句 ${out.added_examples} · 退休 ${out.retired_examples || 0} · 恢复 ${out.restored_examples || 0} · 冲突未导入 ${out.blocked_count || 0} · 待补全 ${out.pending_count} · 语音排队 ${out.audio_queued} · 错误 ${out.error_count}`;
           slot.innerHTML = `<div class="step-card">
             <strong style="color:var(--ok)">${esc(summary)}</strong>
-            ${out.blocked_count ? importIssues(out.warnings, '导入提醒', 'warn') : ''}
-            ${out.pending_count ? '<div class="book-note">待补全的词补上释义后才会参与训练。在词库的「导出与补全」中可复制提示词。</div>' : ''}
+            ${importIssues(out.warnings, '导入提醒', 'warn')}
+            ${out.pending_count ? '<div class="book-note">待补全的词可以听读，补上释义后才会参与训练。在词库的「导出与补全」中可复制提示词。</div>' : ''}
             <div class="toolbar-group"><button id="btn-imp-go-lib" class="btn btn-primary">查看词库</button>
               <button id="btn-imp-go-study" class="btn">开始当前范围训练</button></div></div>`;
-          byId('btn-imp-go-lib').onclick = () => browse(data.book_id);
+          byId('btn-imp-go-lib').onclick = () => browse(out.book_id);
           byId('btn-imp-go-study').onclick = study;
           slot.scrollIntoView({ block: 'nearest' });
         } catch (err) {
@@ -116,6 +142,14 @@ export function bindBatch({ lang, showToast, study, browse }) {
           }
         } finally { panel.inert = false; }
       });
+      if (res.can_revise_fields) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'text-btn';
+        btn.textContent = data.revise_fields ? '返回保守导入预览' : '预览同来源的释义、音标与词形修订';
+        btn.onclick = () => runPreview(!data.revise_fields);
+        slot.prepend(btn);
+      }
       slot.scrollIntoView({ block: 'start' });
     } catch (err) {
       if (valid()) slot.textContent = `解析失败：${err.message}`;
@@ -139,29 +173,35 @@ function importIssues(rows, title, color) {
     }).join('')}</div></details>`;
 }
 
-function previewRow(entry, i, selected) {
-  const { headword, gloss_zh, _pick, _choices, _conflicts, _pending } = entry;
+function previewRow(entry, i, selected, renderNotes) {
+  const { headword, _pick, _choices, _conflicts, _pending } = entry;
   const multi = entry._bare && _choices.length > 1;
   const options = [..._choices];
   if (_pick === 'new') options.unshift({ uid: 'new', gloss_zh: _pending ? '待补全' : '新建义项' });
-  const examples = (entry.contexts || []).filter(c => c.sentence?.trim() && c.sentence.trim() !== '___');
+  const examples = (entry.contexts || []).filter(c => c.sentence?.trim() && c.sentence.trim() !== '___' &&
+    !/^(?:bare|holdout):/.test(c.id || ''));
   const info = [entry.pos, entry.domain, entry.cefr_level, examples.length && `${examples.length} 条例句`].filter(Boolean);
   const changes = entry._example_changes;
   if (changes) info.push(`例句：新增 ${changes.add}、退休 ${changes.retire}、恢复 ${changes.restore}`);
+  if (entry._field_changes?.length) info.push(`将修订字段：${entry._field_changes.join('、')}`);
   if (entry.sense_uid) info.push(entry.sense_uid);
   if (entry._blocked) info.push('已阻止导入，原内容和进度不变');
   else if (_pick === 'new' && entry.sense_uid) info.push('独立新建，不继承其他义项的进度');
+  const notes = entry.lang === 'de' && renderNotes ? renderNotes(entry) : '';
+  const translations = entry.lang === 'de' ? examples.map(displayTranslation).filter(Boolean) : [];
   return `<div class="import-preview-row" data-entry-index="${i}">
     <div style="flex:1 1 12rem">
-      <strong>${esc(headword)}</strong> ${esc(gloss_zh)}
+      <strong>${esc(headword)}</strong> ${esc(entry._gloss ?? displayGloss(entry))}
       <div class="book-note">${info.map(esc).join(' · ')}${multi ? ' 可多选' : ''}</div>
+      ${notes || translations.length ? `<details class="book-note"><summary>查看词卡内容</summary>${notes}
+        ${translations.length ? `<div>例句译文</div><ul>${translations.map(t => `<li>${esc(t)}</li>`).join('')}</ul>` : ''}</details>` : ''}
       ${entry._duplicate_reason ? `<div class="book-note">${esc(entry._duplicate_reason)}</div>` : ''}
       ${_conflicts?.length ? `<div style="color:var(--warn)">冲突：${_conflicts.map(esc).join('；')}</div>` : ''}
     </div>
     <div style="flex:2 1 18rem;display:grid;gap:.3rem">
       ${options.map(c => `<label class="checkbox-row">
         <input type="${multi ? 'checkbox' : 'radio'}" name="choice-${i}" data-pick value="${esc(c.uid)}" ${selected.includes(c.uid) ? 'checked' : ''}>
-        <span>${esc(c.gloss_zh || '待补全')} <span class="book-note">${[c.pos, c.domain, c.cefr_level, c.source].filter(Boolean).map(esc).join(' · ')}</span>
+        <span>${esc((c.gloss_bridge ?? displayGloss(c)) || '待补全')} <span class="book-note">${[c.pos, c.domain, c.cefr_level, c.source].filter(Boolean).map(esc).join(' · ')}</span>
         ${c.uid === _pick ? '<span class="entry-lang">推荐</span>' : ''}</span>
       </label>`).join('')}
     </div>
@@ -169,7 +209,7 @@ function previewRow(entry, i, selected) {
   </div>`;
 }
 
-function renderPreview(slot, res, title, commit) {
+function renderPreview(slot, res, title, renderNotes, commit) {
   const { entries, metadata, format_detected } = res;
   const meta = [metadata?.title, metadata?.author, metadata?.version, metadata?.lang, metadata?.domain,
     metadata?.level, metadata?.source, metadata?.license_text].filter(Boolean).map(esc).join(' · ');
@@ -206,7 +246,7 @@ function renderPreview(slot, res, title, commit) {
   }
   function renderPage() {
     rows.innerHTML = entries.slice(offset, offset + pageSize).map((entry, idx) =>
-      previewRow(entry, offset + idx, selections[offset + idx] || [entry._pick])).join('');
+      previewRow(entry, offset + idx, selections[offset + idx] || [entry._pick], renderNotes)).join('');
     rows.scrollTop = 0;
     if (entries.length > pageSize) {
       pages.innerHTML = `<button class="text-btn" data-prev ${offset ? '' : 'disabled'}>上一页</button>

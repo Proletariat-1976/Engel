@@ -202,12 +202,11 @@ def build_synonym_feedback(
     for standard, aliases in entry.extra_fields.get('spelling_variants', {}).items():
         targets.update([standard, *aliases])
     forbidden = _extract_forbidden_hint_tokens(entry, expected) | targets
-    if entry.lang == "de":
-        forbidden |= {expand_german_ascii(s.lower()) for s in forbidden}
 
     def safe(text: str) -> str:
         masked = scrub_spoiler_text(
-            normalize_spaces(text).replace("’", "'"), forbidden, mask_gender_zh=bool(entry.morphology.get("gender"))
+            normalize_spaces(text).replace("’", "'"), forbidden,
+            mask_gender_zh=entry.lang == 'de' and bool(entry.morphology.get("gender")), lang=entry.lang,
         )
         # The hint scrubber intentionally lets short stems through in compounds.
         if any(len(t) >= 3 and t.casefold() in masked.casefold() for t in targets):
@@ -358,6 +357,21 @@ def _extract_forbidden_hint_tokens(
         val = morph.get(key)
         if val:
             raw_chunks.append(str(val))
+    if entry.lang == "de":
+        # replacement_de imports the German plugin; resolve it only at hint time.
+        from app.core.replacement_de import noun_forms, verb_forms
+        for m in (morph, root_entry.morphology if root_entry else {}):
+            raw_chunks.extend(str(m[k]) for k in ("comparative", "superlative") if m.get(k))
+            if m.get("gender"):
+                raw_chunks.extend(noun_forms(m))
+            if m.get("infinitive") or m.get("verb_class"):
+                raw_chunks.extend(verb_forms(m))
+        for mapping in entry.extra_fields.get("usage_spellings", {}).values():
+            if isinstance(mapping, str):
+                raw_chunks.append(mapping)
+            elif isinstance(mapping, dict):
+                for spelling, aliases in mapping.items():
+                    raw_chunks.extend([spelling, *aliases])
     if root_entry:
         raw_chunks.append(root_entry.headword)
         rm = root_entry.morphology or {}
@@ -387,20 +401,38 @@ _NO_COMPOUND_MASK = {
 }
 
 
-def scrub_spoiler_text(text: str, forbidden_tokens: set[str], mask_gender_zh: bool = False) -> str:
-    """Mask any direct target spellings, morphological forms, or compound words containing them in L1 hints."""
+_ZH_GENDER = re.compile(r"（?(?:阳性|阴性|中性)(?:名词)?）?")
+
+
+def _hint_pattern(token: str, lang: str) -> str:
+    if lang != 'de' or token.isascii():
+        return re.escape(token)
+    # Each letter can be transliterated independently (Größe, Groeße, Grösse, Groesse).
+    return ''.join(f'(?:{ch}|{expand_german_ascii(ch)})' if ch in 'äöüß' else re.escape(ch)
+                   for ch in token.lower())
+
+
+def scrub_spoiler_text(
+    text: str,
+    forbidden_tokens: set[str],
+    mask_gender_zh: bool = False,
+    *,
+    lang: str = "",
+) -> str:
+    """Mask answers in hints. Outside German, gender-only calls affect Chinese labels only."""
     if not text:
         return ""
+    if mask_gender_zh and lang != 'de':
+        return _ZH_GENDER.sub('（词性略）', text)
+    patterns = [(tok, _hint_pattern(tok, lang)) for tok in sorted(forbidden_tokens, key=len, reverse=True)]
     out = text
-    for tok in sorted(forbidden_tokens, key=len, reverse=True):
-        escaped = re.escape(tok)
+    for _, escaped in patterns:
         out = re.sub(rf"(?<![A-Za-zÄÖÜäöüß]){escaped}(?![A-Za-zÄÖÜäöüß])", "___", out, flags=re.IGNORECASE)
     # Also mask compound words embedding a >=4-char target token (e.g. "mitnehmen" when target is "nehmen")
     # and prefix/stem hyphen notations like "mit-" or "-hängen"
-    for tok in sorted(forbidden_tokens, key=len, reverse=True):
+    for tok, escaped in patterns:
         if " " in tok or len(tok) < 2:
             continue
-        escaped = re.escape(tok)
         if len(tok) >= 4 and tok.lower() not in _NO_COMPOUND_MASK:
             out = re.sub(
                 rf"(?<![A-Za-zÄÖÜäöüß])[A-Za-zÄÖÜäöüß]*{escaped}[A-Za-zÄÖÜäöüß]*(?![A-Za-zÄÖÜäöüß])",
@@ -411,7 +443,13 @@ def scrub_spoiler_text(text: str, forbidden_tokens: set[str], mask_gender_zh: bo
         out = re.sub(rf"(?<![A-Za-zÄÖÜäöüß]){escaped}-(?![A-Za-zÄÖÜäöüß])", "___-", out, flags=re.IGNORECASE)
         out = re.sub(rf"(?<![A-Za-zÄÖÜäöüß])-{escaped}(?![A-Za-zÄÖÜäöüß])", "-___", out, flags=re.IGNORECASE)
     if mask_gender_zh:
-        out = re.sub(r"（?(?:阳性|阴性|中性)(?:名词)?）?", "（词性略）", out)
+        out = _ZH_GENDER.sub('（词性略）', out)
+        out = re.sub(
+            r"(?<![A-Za-zÄÖÜäöüß])(?:(?:weak|strong)\s+)?(?:masculine|feminine|neuter|maskulinum|femininum|neutrum)(?:\s+noun)?(?![A-Za-zÄÖÜäöüß])",
+            "（词性略）",
+            out,
+            flags=re.IGNORECASE,
+        )
     # Collapse redundant placeholder chains
     out = re.sub(r"(___\s*[/·,，]\s*)+___", "___", out)
     return out.strip()
@@ -470,6 +508,10 @@ class LanguagePlugin(ABC):
         """Execute structured 5-tier diagnostic grading."""
 
     @abstractmethod
+    def audio_profile(self) -> dict[str, Any]:
+        """Declare voice model identifiers for Phase 2 TTS integration."""
+
+    @abstractmethod
     def prompt_profile(self) -> dict[str, str]:
         """Declare language-specific rules and examples for zero-API-key batch import prompts."""
 
@@ -487,27 +529,40 @@ class LanguagePlugin(ABC):
         skeleton_hints: list[str] = []
         if hint_level >= 1:
             forbidden = _extract_forbidden_hint_tokens(entry, expected_answers, root_entry)
-            is_noun_with_gender = bool((entry.morphology or {}).get("gender"))
+            is_noun_with_gender = entry.lang == 'de' and bool(entry.morphology.get('gender'))
             if entry.etymology_note:
-                safe_ety = scrub_spoiler_text(entry.etymology_note, forbidden, mask_gender_zh=is_noun_with_gender)
+                safe_ety = scrub_spoiler_text(
+                    entry.etymology_note, forbidden, mask_gender_zh=is_noun_with_gender, lang=entry.lang
+                )
                 if safe_ety and safe_ety.replace("_", "").strip(" ：:()（）/·-，。；;"):
                     hint_texts.append(f"词源/构词：{safe_ety}")
             if entry.cognates:
                 safe_cog = [
-                    scrub_spoiler_text(c, forbidden, mask_gender_zh=is_noun_with_gender)
+                    scrub_spoiler_text(c, forbidden, mask_gender_zh=is_noun_with_gender, lang=entry.lang)
                     for c in entry.cognates
                 ]
-                safe_cog = [c for c in safe_cog if c]
+                if entry.lang == 'de':
+                    safe_cog = [c for c in safe_cog if c.replace('（词性略）', '').replace('_', '').strip(' ：:()（）/·-，。；;')]
+                else:
+                    safe_cog = [c for c in safe_cog if c]
                 if safe_cog:
                     hint_texts.append("同源词：" + " / ".join(safe_cog))
             if context and context.collocation_hint:
-                safe_col = scrub_spoiler_text(context.collocation_hint, forbidden, mask_gender_zh=is_noun_with_gender)
+                safe_col = scrub_spoiler_text(
+                    context.collocation_hint, forbidden, mask_gender_zh=is_noun_with_gender, lang=entry.lang
+                )
                 if safe_col:
                     hint_texts.append(f"搭配线索：{safe_col}")
             if root_entry:
-                hint_texts.append(f"词族线索：与「{root_entry.gloss_zh}」对应的母词根同属一个词族")
+                root_gloss = root_entry.gloss_zh
+                if entry.lang == "de":
+                    from app.core.usages import bridge_gloss
+                    root_gloss = scrub_spoiler_text(bridge_gloss(root_entry) or root_entry.gloss_l2,
+                                                   forbidden, lang=entry.lang)
+                if root_gloss.strip('_ '):
+                    hint_texts.append(f"词族线索：与「{root_gloss}」对应的母词根同属一个词族")
             if not hint_texts and entry.gloss_l2:
-                safe_l2 = scrub_spoiler_text(entry.gloss_l2, forbidden)
+                safe_l2 = scrub_spoiler_text(entry.gloss_l2, forbidden, mask_gender_zh=is_noun_with_gender, lang=entry.lang)
                 if safe_l2:
                     hint_texts.append(f"释义补充：{safe_l2}")
         if hint_level >= 2:

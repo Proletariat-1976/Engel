@@ -75,6 +75,9 @@ export const api = {
     const qs = excludeId ? `?exclude_id=${encodeURIComponent(excludeId)}` : "";
     return request(`/api/quote/next${qs}`);
   },
+  saveQuotePreferences(patch) {
+    return request('/api/quote/preferences', {method:'PATCH', body:JSON.stringify(patch)});
+  },
   nextSessionItem(lang, forceBypass = false, studyFilter = 'all') {
     const params = new URLSearchParams();
     if (lang) params.set("lang", lang);
@@ -132,6 +135,9 @@ export const api = {
     });
   },
   books(lang) { return request(`/api/books?${new URLSearchParams({lang})}`); },
+  updateBookScope(lang, changes) {
+    return request('/api/books/scope', {method:'PATCH', body:JSON.stringify({lang, changes})});
+  },
   startPractice(data) { return request('/api/practice/start', {method:'POST', body:JSON.stringify(data)}); },
   practiceAction(data) { return request('/api/practice/action', {method:'POST', body:JSON.stringify(data)}); },
   practiceAudio(round_id, index) {
@@ -142,6 +148,9 @@ export const api = {
   removeBooks(lang,ids) { return request('/api/books/remove', {method:'POST', body:JSON.stringify({lang,ids})}); },
   editPersonal(id,fields,translations) {
     return request(`/api/entries/personal/${encodeURIComponent(id)}`, {method:'PATCH', body:JSON.stringify({fields,translations})});
+  },
+  reviseContext(id, fields) {
+    return request(`/api/contexts/${encodeURIComponent(id)}`, {method:'PATCH', body:JSON.stringify(fields)});
   },
   exportBook(id, format) {
     return request(`/api/books/${encodeURIComponent(id)}/export?${new URLSearchParams({ format })}`);

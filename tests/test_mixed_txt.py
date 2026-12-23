@@ -142,10 +142,11 @@ def test_prompt_example_is_importable_and_uses_plugin_rules(lang):
     result = catalog(example, lang)
     assert result["metadata"]["lang"] == lang
     assert not result["errors"] and not result["warnings"]
-    entry, = result["entries"]
-    assert entry["lang"] == lang
-    assert len(entry["contexts"]) == 2
-    assert all(ctx["sentence"].count("___") == 1 for ctx in entry["contexts"])
+    assert len(result["entries"]) == 2
+    for entry in result["entries"]:
+        assert entry["lang"] == lang
+        assert len(entry["contexts"]) == 2
+        assert all(ctx["sentence"].count("___") >= 1 and ctx["sentence"].count("___") == len(ctx["blank_answers"]) for ctx in entry["contexts"])
 
 
 def test_jsonl_completion_prompt_preserves_identity_but_not_learning_data():

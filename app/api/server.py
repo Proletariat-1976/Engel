@@ -18,7 +18,7 @@ from app.core.database import DatabaseManager
 from app.core.importer import build_ai_batch_prompt
 from app.api.catalog import register_catalog
 from app.api.placement import register_placement
-from app.core.models import AppSettings, EntrySource, EntryType, StudyFilter, StudyMode
+from app.core.models import AppSettings, EntrySource, EntryType, QuoteCategoryFilter, StudyFilter, StudyMode
 from app.core.quotes import load_quotes, pick_random_quote
 from app.core.scheduler import FSRSEngine, format_interval_human
 from app.core.progression import prior_state
@@ -42,6 +42,7 @@ class Stage0CompleteReq(BaseModel):
 class HintReq(BaseModel):
     question_id: str | None = None
     chinese: bool = False
+    bridge: bool = False
     card_id: str
     context_id: str | None = None
     mode: str = "cloze"
@@ -167,6 +168,11 @@ class BookSelection(BaseModel):
     ids: list[str] = Field(min_length=1)
 
 
+class BookScope(BaseModel):
+    lang: str
+    changes: dict[str, bool] = Field(min_length=1)
+
+
 class PersonalEdit(BaseModel):
     fields: dict[str, str] = Field(default_factory=dict)
     translations: dict[str, str] = Field(default_factory=dict)
@@ -190,6 +196,11 @@ class MemberInput(BaseModel):
     entry_source: EntrySource
     entry_id: str
     include: bool
+
+
+class QuotePreferencePatch(BaseModel):
+    quote_category: QuoteCategoryFilter | None = None
+    pinned_quote_id: str | None = None
 
 
 # ------------------------------------------------------------------
@@ -252,6 +263,12 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
     def health() -> dict[str, Any]:
         return {"status": "ok", "app": "Engel", "version": __version__}
 
+    @app.get("/api/ready", include_in_schema=False)
+    async def ready() -> dict[str, str]:
+        # The profile is initialized before serving. Verify HTTP and the startup
+        # token without probing audio, touching the database or using a worker.
+        return {"status": "ready"}
+
     def _pick_single_lang(lang: str | None = None, langs: str | None = None) -> str:
         settings = database.get_settings()
         if lang and registry.has(lang.strip()):
@@ -270,18 +287,20 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
         settings = database.get_settings()
         active_lang = _pick_single_lang(lang, langs)
         quotes = load_quotes()
-        quote = pick_random_quote(category=settings.quote_category, quotes=quotes)
+        pinned = next((q for q in quotes if q.id == settings.pinned_quote_id), None)
+        quote = pinned or pick_random_quote(category=settings.quote_category, quotes=quotes)
         summary = sessions.get_queue_summary(lang=active_lang)
         plugins_list = registry.list_plugins()
         counts = {p['code']:database.count_entries_by_lang(str(p['code'])) for p in plugins_list}
-        _, scope_count = database.library_page(lang=active_lang, limit=1, study_only=True, include_suspended=False)
+        _, scope_count = database.library_page(lang=active_lang, limit=0, study_only=True, include_suspended=False)
 
         return {
             "app_name": "Engel",
             "profile": next(p for p in app.state.profiles.list() if p['id']==app.state.profile_id),
             "version": __version__,
             "current_lang": active_lang,
-            "quote": quote.model_dump() if quote else None,
+            "quote": quote.model_dump(),
+            "quotes": [q.model_dump() for q in quotes],
             "quote_categories": sorted({q.category for q in quotes}),
             "single_quote": len(quotes) == 1,
             "queue_summary": summary,
@@ -296,6 +315,7 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
                 "current_lang": active_lang,
                 "active_langs": [active_lang],
                 "quote_category": settings.quote_category,
+                "pinned_quote_id": pinned.id if pinned else None,
                 "german_ascii_grading": settings.german_ascii_grading,
                 "idle_timeout_sec": settings.idle_timeout_sec,
                 "audio_autoplay": settings.audio_autoplay,
@@ -308,7 +328,19 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
     def next_quote(exclude_id: str | None = None) -> dict[str, Any]:
         settings = database.get_settings()
         quote = pick_random_quote(category=settings.quote_category, exclude_id=exclude_id)
-        return {"quote": quote.model_dump() if quote else None}
+        return {"quote": quote.model_dump()}
+
+    @app.patch("/api/quote/preferences")
+    def update_quote_preferences(patch: QuotePreferencePatch) -> dict[str, Any]:
+        changes = patch.model_dump(exclude_unset=True)
+        if patch.quote_category is None:
+            changes.pop('quote_category', None)
+        if patch.pinned_quote_id is not None and not any(q.id == patch.pinned_quote_id for q in load_quotes()):
+            raise HTTPException(status_code=404, detail="这条语录已不在目录中")
+        if changes:
+            database.save_setting_values(changes)
+        settings = database.get_settings()
+        return {"quote_category": settings.quote_category, "pinned_quote_id": settings.pinned_quote_id}
 
     # ------------------------------------------------------------------
     # Study Session Flow
@@ -456,6 +488,16 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(400,str(exc)) from exc
 
+    @app.patch('/api/books/scope')
+    def update_book_scope(req: BookScope):
+        if not registry.has(req.lang):
+            raise HTTPException(400, '未安装该语种')
+        try:
+            database.update_book_scope(req.lang, req.changes)
+            return {'ok': True}
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
     @app.post('/api/books/remove')
     def remove_books(req: BookSelection):
         try:
@@ -554,7 +596,7 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
             raise HTTPException(status_code=400, detail=f"暂不支持语种：{req.lang}")
         if not req.headword.strip() or not bridge_gloss(req):
             raise HTTPException(status_code=400, detail="词目与桥接释义不能为空")
-        payload = req.model_dump()
+        payload = req.model_dump(exclude_unset=True)
         skip = payload.pop("skip_stage0", False)
         try:
             entry, card, reused = database.capture_entry(payload,req.book_id,skip)
@@ -589,7 +631,7 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
         if entry is None:
             raise HTTPException(status_code=404, detail="词条不存在")
         try:
-            ctx = database.add_extra_context(entry_source, entry_id, req.model_dump(), book_id=req.book_id)
+            ctx = database.add_extra_context(entry_source, entry_id, req.model_dump(exclude_unset=True), book_id=req.book_id)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"ok": True, "context": ctx.model_dump()}
@@ -630,8 +672,10 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
     def update_settings(new_settings: AppSettings) -> dict[str, Any]:
         if new_settings.current_lang and not registry.has(new_settings.current_lang):
             raise HTTPException(status_code=400, detail=f"未安装该语种插件：{new_settings.current_lang}")
-        saved = database.save_settings(new_settings)
-        return saved.model_dump()
+        # Only the dedicated cover action may change the pin. In-flight general
+        # settings requests (theme, language, sound, etc.) must not overwrite it.
+        database.save_setting_values(new_settings.model_dump(exclude={'pinned_quote_id'}))
+        return database.get_settings().model_dump()
 
     @app.get("/api/stats/summary")
     def stats_summary(lang: str | None = None) -> dict[str, Any]:

@@ -56,6 +56,7 @@ class Desktop:
             self.audio[key] = AudioManager(cache_dir=db.user_db_path.parent/'audio_cache')
         app = self.factory(db,token,self.frontend,self.audio[key])
         app.state.profile_id = key
+        app.state.is_current = lambda: self.current is app
         app.state.profiles = self.store
 
         @app.get('/api/profiles')

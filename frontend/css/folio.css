@@ -80,6 +80,13 @@ body[data-view=library] .viewport {padding-block:1rem 2rem;width:min(94vw,1440px
 .folio-run>div,[data-sheet-actions] {display:inline-flex;align-items:center;flex-wrap:wrap;gap:.6rem}
 .folio-run .text-btn,[data-sheet-actions] .text-btn {font-size:1em;padding:0}
 .lex-sheet .lex-head {margin:1.07em 0 .12em}
+.reading-voice {display:inline-flex;align-items:baseline;gap:.3rem;color:var(--muted);font:normal .84rem/1.45 var(--font-sans);max-width:100%}
+.reading-voice select {font:inherit;min-width:0;color:var(--pine)}
+[data-voice-slot]:empty,.index-voice {display:none}
+[data-reading][data-buffer]::before {content:'';width:.42em;height:.42em;border:1px solid currentColor;border-radius:50%;flex:none}
+[data-reading][data-buffer=ready]::before {background:var(--pine);border-color:var(--pine)}
+[data-reading][aria-busy=true] {cursor:progress;color:var(--main)}
+[data-reading][aria-busy=true]::before {content:'…';width:auto;height:auto;background:none;border:0}
 .lex-sheet .lex-head h2 {font-size:3.15em;line-height:1.07;letter-spacing:-.018em}
 .lex-sheet .ipa-text {font-size:1.22em;letter-spacing:normal}
 .lex-sheet .book-note,.lex-sheet .audio-btn,.lex-sheet .reading-notes {font-size:.95em}
@@ -104,6 +111,7 @@ body[data-view=library] .viewport {padding-block:1rem 2rem;width:min(94vw,1440px
 #recall-stats:has([open]),#recall-stats[open] {flex-basis:100%}
 .folio-library :focus-visible,.type-setting :focus-visible {outline:2px solid var(--pine);outline-offset:-2px}
 @media(max-width:900px){
+  .index-voice:not(:empty) {display:block}
   .folio-grid {grid-template-columns:minmax(0,1fr);height:clamp(21rem,calc(100dvh - 16rem),56rem)}
   .folio-grid:not(.reading) #lib-reader,.folio-grid.reading .folio-index {display:none}
   .index-return {display:block;padding:.5rem 0}
@@ -112,4 +120,4 @@ body[data-view=library] .viewport {padding-block:1rem 2rem;width:min(94vw,1440px
   .lex-sheet .lex-head h2 {font-size:2.6em}
   .folio-library .shelf-row .shelf-title {flex-basis:100%}
 }
-@media(max-width:510px){.folio-range span{display:none}.folio-sense{grid-template-columns:1.35em minmax(0,1fr)}.folio-example{padding-left:.5em}}
+@media(max-width:510px){.folio-range>span{display:none}.folio-sense{grid-template-columns:1.35em minmax(0,1fr)}.folio-example{padding-left:.5em}}

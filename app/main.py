@@ -97,12 +97,12 @@ def _wait_for_server(
             if not thread.is_alive():
                 return False
             try:
-                # Verify BOTH health AND that this endpoint holds our exact startup token
-                resp = client.get(f"{url}/api/audio/status", headers={"X-Engel-Token": token})
+                resp = client.get(f"{url}/api/ready", headers={"X-Engel-Token": token})
                 if resp.status_code == 200:
                     return True
-            except Exception:
-                time.sleep(0.08)
+            except httpx.RequestError:
+                pass
+            time.sleep(0.08)
     return False
 
 

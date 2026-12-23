@@ -8,7 +8,7 @@ import json
 import uuid
 
 from app.core import holdouts, migrations, usages, relation_sync
-from app.core.books import LEVELS
+from app.core.books import IN_SCOPE, LEVELS
 from app.core.exchange import MAX_ENTRIES, _uid, study_mode, validate_recognition
 from app.core.extensions import Extensions
 from app.core.importer import _finalize_entry_dict, _normalized, _normalized_pos, _sense_match, parse_batch_text
@@ -19,6 +19,7 @@ FIELDS = ('pos', 'cefr_level', 'ipa', 'frequency_rank', 'gloss_zh', 'gloss_l2', 
           'morphology', 'cognates', *EXTRA)
 EXAMPLE = ('translation_zh', 'translation_en', 'collocation_hint', 'tense_hint', 'valid_synonyms', 'synonym_notes')
 LEGACY_COURSES = {'viss-en-basic-trial', 'viss-en-basic-pilot100', 'viss-en-basic-full', 'book_basic_de_en_100_pilot'}
+REVISION_FIELDS = ('gloss_zh','gloss_l2','ipa','morphology','extra_fields','sense_synonyms','confusables')
 
 
 def _json(obj):
@@ -112,10 +113,24 @@ def _local(db, conn, lang, words):
     return grouped
 
 
-def _rank(item, domain, level):
+def entry_gloss(item, mode='recall'):
+    """Use the active track's required gloss, without falling back to another language."""
+    if mode == 'recognition':
+        return (item.get('gloss_zh') or '').strip()
+    return usages.bridge_gloss(item)
+
+
+def _display_gloss(item, mode):
+    gloss = entry_gloss(item, mode)
+    if gloss or mode == 'recognition':
+        return gloss
+    return (item.get('gloss_zh') or '').strip() or (item.get('gloss_l2') or '').strip()
+
+
+def _rank(item, domain, level, mode):
     lev = (item.get('cefr_level') or '').upper()
     distance = abs(LEVELS.index(lev) - LEVELS.index(level)) if lev in LEVELS[:-1] and level in LEVELS[:-1] else 7
-    return (not usages.bridge_gloss(item), bool(domain) and _normalized(item.get('domain') or '') != _normalized(domain),
+    return (not entry_gloss(item, mode), bool(domain) and _normalized(item.get('domain') or '') != _normalized(domain),
             distance, item.get('frequency_rank') or 2**63, not item.get('entry_source'), item['sense_uid'])
 
 
@@ -308,9 +323,9 @@ def _apply_course_plan(db, conn, book, source, match, plan):
         _mark_course_example(conn, source, ctx)
 
 
-def _choice(item):
+def _choice(item, mode):
     source = item.get('provenance', {}).get('name') or ('内置' if item.get('entry_source') == 'seed' else '本地')
-    return dict(uid=item['sense_uid'], source=source,
+    return dict(uid=item['sense_uid'], source=source, gloss_bridge=_display_gloss(item, mode),
                 **{k: item.get(k) for k in ('gloss_zh', 'pos', 'cefr_level', 'domain', 'frequency_rank')})
 
 
@@ -325,11 +340,13 @@ def _upgrade_definitions(db, conn, target, decoded, previous):
     old = {e['sense_uid']:e for e in originals}
     if len(old)!=len(entries) or old.keys()!={e['sense_uid'] for e in entries}:
         raise ValueError('课程升级义项不匹配')
-    fields = ('gloss_zh','gloss_l2','extra_fields','sense_synonyms','confusables')
+    fields = REVISION_FIELDS
     for e in entries:
         uid = e['sense_uid']
         before = old[uid]
-        changes = {k:e.get(k, {} if k in EXTRA else '') for k in fields if e.get(k)!=before.get(k)}
+        def value(item, k):
+            return item.get(k) or ({} if k in EXTRA or k == 'morphology' else '')
+        changes = {k:value(e, k) for k in fields if value(e, k)!=value(before, k)}
         if not changes:
             continue
         row = conn.execute('''SELECT e.*,s.lemma_uid,s.sense_uid,s.payload FROM custom_entries e
@@ -346,13 +363,43 @@ def _upgrade_definitions(db, conn, target, decoded, previous):
                 conn.execute('''SELECT 1 FROM study_turns JOIN cards USING(card_id)
                     WHERE entry_source='custom' AND entry_id=?''',(row['id'],)).fetchone()):
             raise ValueError(f'不允许覆盖共享、已修改或正在作答的义项：{uid}')
-        overlay = json.loads(row['payload'])
-        overlay.update({k:v for k,v in changes.items() if k in EXTRA})
-        conn.execute('UPDATE sense_index SET payload=? WHERE sense_uid=?',(_json(overlay),uid))
-        local.update(changes)
-        conn.execute('UPDATE custom_entries SET gloss_zh=?,gloss_l2=? WHERE id=?',
-                     (local['gloss_zh'],local['gloss_l2'],row['id']))
-        relation_sync.baseline(conn,local)
+        _replace_fields(conn, local, changes)
+
+
+def _replace_fields(conn, match, changes):
+    for key, value in changes.items():
+        if key in EXTRA:
+            continue
+        column = key + '_json' if key == 'morphology' else key
+        conn.execute(f'UPDATE custom_entries SET {column}=? WHERE id=?',
+                     (_json(value) if key == 'morphology' else value, match['id']))
+    row = conn.execute('SELECT payload FROM sense_index WHERE sense_uid=?', (match['sense_uid'],)).fetchone()
+    overlay = json.loads(row[0])
+    overlay.update({k: v for k, v in changes.items() if k in EXTRA})
+    conn.execute('UPDATE sense_index SET payload=? WHERE sense_uid=?', (_json(overlay), match['sense_uid']))
+    match.update(changes)
+    relation_sync.baseline(conn,match)
+
+
+def _field_revision(conn, target, course, incoming, local):
+    changes = {k: incoming[k] for k in REVISION_FIELDS if k in incoming and incoming[k] != local.get(k)}
+    if not changes:
+        return {}, ''
+    uid = local['sense_uid']
+    owners = conn.execute('SELECT book_id FROM book_entries WHERE entry_source=? AND entry_id=?',
+                          (local['entry_source'], local['id'])).fetchall()
+    baseline = conn.execute('SELECT payload_hash,user_edited FROM entry_baselines WHERE entry_key=?', (uid,)).fetchone()
+    def bindings(e):
+        return {u['id']:u['pos'] for u in e.get('extra_fields',{}).get('usages', [])}
+    if (not _same_course(conn, target, course, local) or [r[0] for r in owners] != [target]
+            or local.get('provenance', {}).get('book_uid') != course or not baseline or baseline[1]
+            or baseline[0] != relation_sync.entry_hash(local)
+            or (changes.keys() & {'extra_fields'} and bindings(incoming)!=bindings(local))
+            or conn.execute('''SELECT 1 FROM study_turns JOIN cards USING(card_id)
+                WHERE entry_source=? AND entry_id=?''', (local['entry_source'], local['id'])).fetchone()):
+        return {}, '修订字段保留本地值（义项共享、已编辑、正在作答、用法结构改变或来源无法确认）'
+    usages.validate({**local, **changes, 'contexts':incoming.get('contexts', [])})
+    return changes, ''
 
 
 def _import_target(db, conn, lang, book_id, decoded, *, install=False):
@@ -385,16 +432,22 @@ def _import_target(db, conn, lang, book_id, decoded, *, install=False):
             conn.execute('UPDATE books SET portable_uid=? WHERE id=?', (uid, target))
     else:
         target = uuid.uuid5(uuid.NAMESPACE_URL, f'engel:recognition:{lang}:{uid}').hex
+        _recognition_title(conn, lang, meta['title'])
         if install:
-            title = meta['title']
-            if conn.execute('SELECT 1 FROM books WHERE lang=? AND title=?', (lang, title)).fetchone():
-                raise ValueError('已有同名词书，请为既有词书改名后重试')
             conn.execute("INSERT INTO books(id,lang,title,kind,study_mode,portable_uid) VALUES(?,?,?,'custom',?,?)",
-                         (target, lang, title, mode, uid))
+                         (target, lang, meta['title'], mode, uid))
     return target, mode
 
 
-def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading=False, mode='recall'):
+def _recognition_title(conn, lang, title):
+    row = conn.execute('SELECT uninstalled FROM books WHERE lang=? AND title=?', (lang, title)).fetchone()
+    if row:
+        if row[0]:
+            raise ValueError('有一本已移除的同名词书但来源不同。请选择现有的空认读册，或新建不同书名的认读册作为目标。')
+        raise ValueError('已有同名词书，请改名或选择未绑定来源的认读册作为目标')
+
+
+def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading=False, mode='recall', revise_fields=False):
     if decoded is None:
         result = parse_batch_text(raw_text, lang, catalog_mode=True, recognition=mode=='recognition')
     else:
@@ -415,6 +468,12 @@ def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading
     if mode == 'recall' and decoded is not None and (meta.get('course_schema') == holdouts.COURSE_SCHEMA
                                 or meta.get('book_uid') in LEGACY_COURSES or (len(decoded)>2 and decoded[2])):
         course = _uid(meta.get('book_uid'))
+    installed_course = _course_source(conn, target) if course else None
+    result['can_revise_fields'] = bool(course and installed_course == course and meta.get('version') and conn.execute('''SELECT 1 FROM import_batches
+        WHERE json_extract(payload,'$.book_id')=? AND json_extract(payload,'$.metadata.book_uid')=?
+        AND json_extract(payload,'$.metadata.version')!=? LIMIT 1''', (target, course, meta['version'])).fetchone())
+    if revise_fields and not result['can_revise_fields']:
+        raise ValueError('显式修订仅用于同一本已导入课程的新旧版本，不能用来跨来源覆盖词条')
     domain = domain.strip() or meta.get('domain', '')
     level = (level or meta.get('level', '')).upper()
     words = list(dict.fromkeys(_normalized(e['headword']) for e in entries))
@@ -433,24 +492,32 @@ def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading
         for row in conn.execute('''SELECT cluster_id,payload FROM net_sources
                 WHERE local_id=? AND source_uid=? ORDER BY cluster_id''',(target,meta.get('book_uid'))):
             digest.update(_json(list(row)).encode())
-    for obj in (target, lang, domain, level, mode, local, external, aliases):
+    for obj in (target, lang, domain, level, mode, local, external, aliases, revise_fields):
         digest.update(_json(obj).encode())
-    holdout_uids = [e['sense_uid'] for e in entries if e.get('holdout') and e.get('sense_uid')]
-    active = {row[0] for row in conn.execute('''SELECT s.sense_uid FROM study_turns t
+    holdout_uids = {e['sense_uid'] for e in entries if e.get('holdout') and e.get('sense_uid')}
+    from app.core.training import turn_source_available
+    active = {row['sense_uid'] for row in conn.execute(f'''SELECT c.*, s.sense_uid, t.payload AS turn,
+        {IN_SCOPE} AS in_scope FROM study_turns t
         JOIN cards c ON c.card_id=t.card_id JOIN sense_index s USING(entry_source,entry_id)
-        WHERE c.card_type!='recognition' ''')} if course or holdout_uids else set()
-    if holdout_uids:
-        for uid, payload in conn.execute('''SELECT sense_uid,payload FROM sense_index WHERE sense_uid IN
-                (SELECT value FROM json_each(?)) ORDER BY sense_uid''', (_json(holdout_uids),)):
-            digest.update(_json([uid, json.loads(payload).get('_holdouts', {}).get(target)]).encode())
+        WHERE c.card_type!='recognition' ''') if turn_source_available(db, row, conn=conn)} if course or holdout_uids else set()
+    saved_holdouts = _book_holdouts(conn, target) if mode == 'recall' else {}
+    projected = _book_examples(db, conn, target) if (saved_holdouts or holdout_uids) else None
+    if projected is not None:
+        digest.update(_json([saved_holdouts, projected]).encode())
     result['blocked_count'] = 0
     seen = defaultdict(list)
     seen_uids = set()
     plans = []
     for i, e in enumerate(entries):
         usages.validate(e)
+        if mode == 'recall':
+            for j, raw in enumerate(e.get('contexts', []), 1):
+                try:
+                    db._normalize_context_item('custom', '', raw, default_target=e['headword'], default_id='preview')
+                except ValueError as exc:
+                    raise ValueError(f'第 {i + 1} 条「{e["headword"]}」例句 {j}：{exc}') from exc
         key = _normalized(e['headword'])
-        bare = not (e.get('gloss_zh','').strip() if mode == 'recognition' else usages.bridge_gloss(e))
+        bare = not entry_gloss(e, mode)
         candidates = local[key]
         uid = e.get('sense_uid')
         if uid:
@@ -468,7 +535,7 @@ def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading
                 options[canonical] = dict(options[canonical], _extension=ext)
             else:
                 options[ext['sense_uid']] = ext
-        choices = sorted(options.values(), key=lambda x: _rank(x, e.get('domain') or domain, e.get('cefr_level') or level))
+        choices = sorted(options.values(), key=lambda x: _rank(x, e.get('domain') or domain, e.get('cefr_level') or level, mode))
         if uid:
             pick = matches
             choices = [pick] if pick else []
@@ -477,8 +544,10 @@ def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading
         else:
             pick = matches or _sense_match(e, choices)
         chosen = pick['sense_uid'] if pick else 'new'
-        conflicts = _identity_conflicts(e, pick) if uid and pick else []
-        if pick and pick.get('entry_source') and _usage_conflict(e, pick):
+        changes, protect_reason = _field_revision(conn, target, course, e, pick) if revise_fields and uid and pick else ({}, '')
+        effective_pick = {**pick, **changes} if changes else pick
+        conflicts = _identity_conflicts(e, effective_pick) if uid and pick else []
+        if pick and pick.get('entry_source') and _usage_conflict(e, effective_pick):
             conflicts.append('用法定义或释义策略与本地义项冲突')
         if uid in active and not upgrading:
             conflicts.append('此题尚未提交，请完成当前题后再导入')
@@ -492,9 +561,13 @@ def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading
         elif pick:
             incoming = options[chosen].get('_extension', e) if bare and not uid else e
             for field in ('gloss_zh', 'ipa', 'gloss_l2', 'pos', 'domain', 'cefr_level', 'morphology', 'sense_synonyms', 'confusables'):
-                a, b = pick.get(field), incoming.get(field)
+                a, b = effective_pick.get(field), incoming.get(field)
                 if a and b and a != b and (not isinstance(a, dict) or any(k in a and a[k] != v for k,v in b.items())):
                     conflicts.append(f'{field} 保留本地值')
+            if changes:
+                e['_field_changes'] = sorted(changes)
+            if protect_reason:
+                conflicts.append(protect_reason)
         if course and not blocked:
             examples = _course_examples(db, e)
             if pick and pick['entry_source'] == 'custom':
@@ -510,15 +583,46 @@ def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading
                             raise ValueError('正在作答的例句不能替换')
                 if revision:
                     e['_example_changes'] = {k: len(v) for k, v in revision.items()}
+        if not blocked:
+            if not revision and pick and pick.get('entry_source'):
+                try:
+                    _example_merge_plan(db, conn, target, pick['entry_source'], pick['id'], e.get('contexts', []),
+                                        recognition=mode == 'recognition', digest=digest, notes=conflicts)
+                except ValueError as exc:
+                    raise ValueError(f'第 {i + 1} 条「{e["headword"]}」：{exc}') from exc
+            if projected is not None:
+                out_uid = pick['sense_uid'] if pick and pick.get('entry_source') else uid or f'#{i + 1}:{e["headword"]}'
+                if out_uid not in projected and pick and pick.get('entry_source'):
+                    projected[out_uid] = _examples_for_membership(db, conn, target, pick['entry_source'], pick['id'])
+                contexts = projected.setdefault(out_uid, [])
+                if revision:
+                    retired = set(revision['retire'])
+                    contexts[:] = [c for c in contexts if c['id'] not in retired]
+                    contexts.extend(_project_contexts(db, conn, revision['restore'] + revision.get('rebind', [])))
+                incoming = revision['add'] if revision else e.get('contexts', [])
+                contexts.extend(_example_for_projection(db._normalize_context_item(
+                    'custom', '', raw, default_target=e['headword'], default_id='preview'))
+                    for raw in incoming if raw['sentence'].strip() != '___')
+                if e.get('holdout'):
+                    holdouts.validate(e['holdout'])
+                    saved_holdouts[out_uid] = e['holdout']
+                elif course and _same_course(conn, target, course, pick, installed_course=installed_course):
+                    if saved_holdouts.pop(out_uid, None):
+                        conflicts.append('整册修订：移除此义项原有的留出题')
+            if conflicts or changes:
+                result['warnings'].append(dict(block_index=i + 1, headword_hint=e['headword'],
+                    reason='；'.join((['将修订：' + '、'.join(sorted(changes))] if changes else []) + conflicts)))
         duplicate = not blocked and (bool(pick and pick.get('entry_source')) or (not uid and bool(_sense_match(e, seen[key]))))
         reason = '已有义项，沿用学习进度并补缺' if duplicate else ''
-        e.update(_choices=[_choice(c) for c in choices], _pick=chosen, _bare=bare,
-                 _pending=bare and not (pick and usages.bridge_gloss(pick)), _conflicts=conflicts, _blocked=blocked,
+        e.update(_choices=[_choice(c, mode) for c in choices], _pick=chosen, _bare=bare, _gloss=_display_gloss(e, mode),
+                 _pending=bare and not (pick and entry_gloss(pick, mode)), _conflicts=conflicts, _blocked=blocked,
                  _is_duplicate=duplicate, _duplicate_reason=reason)
         if duplicate:
             result['duplicates'].append(dict(index=i, headword=e['headword'], gloss_zh=e['gloss_zh'], lang=lang, reason=reason))
         seen[key].append(e)
-        plans.append(({c['sense_uid']: c for c in choices}, revision))
+        plans.append(({c['sense_uid']: c for c in choices}, revision, changes))
+    if projected is not None:
+        _check_projected_holdouts(projected, saved_holdouts)
     digest.update(_json(result).encode())
     result['fingerprint'] = digest.hexdigest()
     return result, plans, local, course
@@ -530,12 +634,15 @@ def _attach(db, conn):
     conn.execute('ATTACH DATABASE ? AS lex', (db.seed_db_path.resolve().as_uri() + '?mode=ro',))
 
 
-def preview(db, raw_text, default_lang, book_id=None, domain='', level='', decoded=None):
+def preview(db, raw_text, default_lang, book_id=None, domain='', level='', decoded=None, *, revise_fields=False):
     with db._connect_user() as conn:
         _attach(db, conn)
         conn.execute('BEGIN')
         target, mode = _import_target(db, conn, default_lang, book_id, decoded)
-        result = _plan(db, conn, raw_text, default_lang, target, domain, level, decoded, mode=mode)[0]
+        result = _plan(db, conn, raw_text, default_lang, target, domain, level, decoded, mode=mode, revise_fields=revise_fields)[0]
+        row = conn.execute('SELECT title,uninstalled FROM books WHERE id=?', (target,)).fetchone()
+        result['target_book'] = dict(id=target, title=row[0] if row else decoded[0]['title'],
+                                     action='restore' if row and row[1] else 'merge' if row else 'create')
         for entry in result['entries']:
             entry.pop('holdout', None)
         return result
@@ -564,44 +671,131 @@ def _selected(e, option, meta):
     return data
 
 
-def _examples(db, conn, book, src, eid, incoming):
+def _same_course(conn, target, course, match, *, installed_course=None):
+    if not match or match.get('entry_source') != 'custom':
+        return False
+    if not conn.execute('SELECT 1 FROM book_entries WHERE book_id=? AND entry_source=? AND entry_id=?',
+                        (target, match['entry_source'], match['id'])).fetchone():
+        return False
+    return (installed_course or _course_source(conn, target)) == course
+
+
+def _course_source(conn, target):
+    row = conn.execute('SELECT payload FROM book_meta WHERE book_id=?', (target,)).fetchone()
+    if row:
+        bound = json.loads(row[0]).get('course_source_uid')
+        if bound:
+            return bound
+    # Earlier installations recorded the source in batch metadata, not book_meta.
+    row = conn.execute('''SELECT json_extract(payload,'$.metadata.book_uid') FROM import_batches
+        WHERE json_extract(payload,'$.book_id')=? AND
+        (json_extract(payload,'$.metadata.course_schema')=? OR
+        json_extract(payload,'$.metadata.book_uid') IN (SELECT value FROM json_each(?))) ORDER BY rowid LIMIT 1''',
+        (target, holdouts.COURSE_SCHEMA, _json(sorted(LEGACY_COURSES)))).fetchone()
+    return row[0] if row else None
+
+
+def _book_holdouts(conn, book):
+    return {uid: data for uid, raw in conn.execute('''SELECT s.sense_uid,s.payload FROM book_entries m
+        JOIN sense_index s USING(entry_source,entry_id) WHERE m.book_id=? AND json_type(s.payload,'$._holdouts')='object'
+        ORDER BY s.sense_uid''', (book,)) if (data := json.loads(raw)['_holdouts'].get(book))}
+
+
+def _example_for_projection(ctx):
+    return dict(id=ctx.id, sentence=ctx.sentence, target_form=ctx.target_form, blank_answers=ctx.blank_answers)
+
+
+def _examples_for_membership(db, conn, book, src, eid):
+    rows = list(conn.execute('''SELECT x.* FROM custom_contexts x LEFT JOIN book_contexts b ON b.context_id=x.id
+        LEFT JOIN context_meta n ON n.context_id=x.id WHERE x.entry_source=? AND x.entry_id=?
+        AND coalesce(b.book_id,json_extract(n.payload,'$.owner_book'),?)=?
+        AND coalesce(json_extract(n.payload,'$._retired'),0)=0 ORDER BY x.id''', (src, eid, book, book)))
+    if src == 'seed':
+        rows.extend(conn.execute('SELECT * FROM lex.contexts WHERE entry_id=? ORDER BY id', (eid,)))
+    return [_example_for_projection(db._row_to_context(row, src)) for row in rows]
+
+
+def _book_examples(db, conn, book):
+    result = defaultdict(list)
+    rows = conn.execute('''SELECT x.*,s.sense_uid FROM book_entries m JOIN sense_index s USING(entry_source,entry_id)
+        JOIN custom_contexts x USING(entry_source,entry_id) LEFT JOIN book_contexts b ON b.context_id=x.id
+        LEFT JOIN context_meta n ON n.context_id=x.id WHERE m.book_id=?
+        AND coalesce(b.book_id,json_extract(n.payload,'$.owner_book'),?)=?
+        AND coalesce(json_extract(n.payload,'$._retired'),0)=0 ORDER BY x.id''', (book, book, book))
+    for row in rows:
+        result[row['sense_uid']].append(_example_for_projection(db._row_to_context(row, row['entry_source'])))
+    for row in conn.execute('''SELECT x.*,s.sense_uid FROM book_entries m JOIN sense_index s USING(entry_source,entry_id)
+        JOIN lex.contexts x ON x.entry_id=m.entry_id WHERE m.book_id=? AND m.entry_source='seed' ORDER BY x.id''', (book,)):
+        result[row['sense_uid']].append(_example_for_projection(db._row_to_context(row, 'seed')))
+    return result
+
+
+def _project_contexts(db, conn, ids):
+    if not ids:
+        return []
+    return [_example_for_projection(db._row_to_context(row, row['entry_source'])) for row in conn.execute(
+        'SELECT * FROM custom_contexts WHERE id IN (SELECT value FROM json_each(?))', (_json(ids),))]
+
+
+def _check_projected_holdouts(contexts, saved):
+    if saved:
+        holdouts.check_separation([dict(sense_uid=uid, contexts=contexts.get(uid, []),
+            **({'holdout': saved[uid]} if uid in saved else {})) for uid in sorted(contexts.keys() | saved.keys())])
+
+
+def _example_merge_plan(db, conn, book, src, eid, incoming, *, recognition, digest=None, notes=None):
     examples = [x for x in incoming if x['sentence'].strip() != '___']
     if not examples:
-        return 0, False
-    recognition = db.book_mode(conn, book) == 'recognition'
-    rows = list(conn.execute('''SELECT x.* FROM custom_contexts x LEFT JOIN book_contexts b ON b.context_id=x.id
+        return [], []
+    rows = list(conn.execute('''SELECT x.*,b.book_id AS owner,n.payload FROM custom_contexts x LEFT JOIN book_contexts b ON b.context_id=x.id
         LEFT JOIN context_meta n ON n.context_id=x.id
         WHERE x.entry_source=? AND x.entry_id=? AND coalesce(b.book_id,json_extract(n.payload,'$.owner_book'),?)=?
         AND coalesce(json_extract(n.payload,'$._retired'),0)=0''',
         (src, eid, None if recognition else book, book)))
     if src == 'seed' and not recognition:
         rows.extend(conn.execute('SELECT * FROM lex.contexts WHERE entry_id=?', (eid,)))
-    known = {_context_key(x): x for x in (db._row_to_context(r, src) for r in rows)}
-    count, edited = 0, False
+    if digest is not None:
+        for row in sorted(rows, key=lambda r: r['id']):
+            digest.update(_json(dict(row)).encode())
+    dedupe = (lambda c: ' '.join(c.sentence.casefold().split())) if recognition else _context_key
+    known = {dedupe(db._row_to_context(r, src)): r for r in rows}
+    additions, changesets = [], []
     for raw in examples:
-        ctx = db._normalize_context_item(src, eid, raw, recognition=recognition)
-        key = _context_key(ctx)
+        ctx = db._normalize_context_item(src, eid, raw, recognition=recognition, default_id='preview')
+        key = dedupe(ctx)
         if key not in known:
             if recognition and len(known) >= 2:
                 raise ValueError('每册每义项最多保留两条认读例句')
-            known[key] = db.add_extra_context(src, eid, raw, book_id=book, connection=conn)
-            count += 1
+            known[key] = None
+            additions.append(raw)
             continue
-        old = known[key]
-        row = conn.execute('SELECT payload FROM context_meta WHERE context_id=?', (old.id,)).fetchone()
-        overlay = json.loads(row[0]) if row else {}
+        row = known[key]
+        if row is None:
+            continue
+        old = db._row_to_context(row, src)
+        overlay = json.loads(row['payload'] or '{}') if 'payload' in row.keys() else {}
         if overlay.get('usage_id', '') != ctx.usage_id:
             raise ValueError('同一例句的 usage_id 冲突，无法合并')
-        if overlay.get('_user_edited'):
-            continue
         if ctx.subgroup_id and ctx.subgroup_id != overlay.get('subgroup_id',''):
             raise ValueError('同一例句的 subgroup_id 冲突，无法合并')
         base = {**vars(old), **_fill(vars(old), overlay, EXAMPLE)}
         changes = _fill(base, raw, EXAMPLE)
+        if overlay.get('_user_edited') or 'owner' not in row.keys() or row['owner'] != book:
+            if changes and notes is not None:
+                notes.append('共享或个人例句保留原样（' + '、'.join(sorted(changes)) + '）')
+            continue
         if changes:
-            conn.execute('INSERT OR REPLACE INTO context_meta VALUES(?,?)', (old.id, _json({**overlay, **changes})))
-            edited = True
-    return count, edited
+            changesets.append((old.id, _json({**overlay, **changes})))
+    return additions, changesets
+
+
+def _examples(db, conn, book, src, eid, incoming):
+    additions, changes = _example_merge_plan(db, conn, book, src, eid, incoming,
+                                             recognition=db.book_mode(conn, book) == 'recognition')
+    conn.executemany('INSERT OR REPLACE INTO context_meta VALUES(?,?)', changes)
+    for raw in additions:
+        db.add_extra_context(src, eid, raw, book_id=book, connection=conn)
+    return len(additions), bool(changes)
 
 
 def _merge(db, conn, target, match, data, skip_stage0, *, revise=False):
@@ -638,7 +832,7 @@ def _merge(db, conn, target, match, data, skip_stage0, *, revise=False):
         conn.execute('UPDATE sense_index SET payload=? WHERE sense_uid=?', (_json(overlay), uid))
         match.update(changes)
     db.ensure_book_card(conn, target, src, eid, match['lang'], skip_stage0=skip_stage0,
-                        playable=match.get('gloss_zh','').strip() if recognition else usages.bridge_gloss(match))
+                         playable=entry_gloss(match, 'recognition' if recognition else 'recall'))
     if not protected:
         relation_sync.baseline(conn,match)
     added, edited = (0, False) if revise else _examples(db, conn, target, src, eid, data.get('contexts', []))
@@ -656,9 +850,9 @@ def _alias(conn, alias, uid):
 
 
 def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decoded=None, selections=None,
-           fingerprint='', skip_duplicates=True, skip_stage0=False, *, previous=None):
+           fingerprint='', skip_duplicates=True, skip_stage0=False, *, previous=None, revise_fields=False):
     selections = selections or {}
-    created, refs = [], []
+    created, words, refs = [], [], []
     skipped = linked = added = pending = updated = 0
     retired = restored = 0
     with db._connect_user(write=True) as conn:
@@ -672,7 +866,9 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
                 raise ValueError('本地课程升级须整册执行')
             _upgrade_definitions(db,conn,target,decoded,previous)
         result, plans, local, course = _plan(db, conn, raw_text, default_lang, target, domain, level, decoded,
-                                             upgrading=previous is not None, mode=mode)
+                                             upgrading=previous is not None, mode=mode, revise_fields=revise_fields)
+        if revise_fields and not fingerprint:
+            raise ValueError('请先预览要应用的同来源修订')
         if previous is not None and (result['blocked_count'] or any(e['_pick']=='new' for e in result['entries'])):
             raise ValueError('升级存在冲突或未安装义项')
         if (fingerprint or selections) and fingerprint != result['fingerprint']:
@@ -682,7 +878,7 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
         meta = result['metadata']
         if mode == 'recognition' and decoded is not None:
             _import_target(db, conn, default_lang, book_id, decoded, install=True)
-        for i, (e, (options, revision)) in enumerate(zip(result['entries'], plans)):
+        for i, (e, (options, revision, fields)) in enumerate(zip(result['entries'], plans)):
             if e['_blocked']:
                 if selections.get(str(i)):
                     raise ValueError(f"义项身份冲突，不能强制合并：{e['sense_uid']}")
@@ -709,7 +905,11 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
                 existing = match is not None
                 if match:
                     skipped += 1
+                    remove_holdout = course and not e.get('holdout') and _same_course(conn, target, course, match)
+                    if fields:
+                        _replace_fields(conn, match, fields)
                     n, m, changed = _merge(db, conn, target, match, data, skip_stage0, revise=bool(revision))
+                    changed = changed or bool(fields)
                     if revision:
                         _apply_course_plan(db, conn, target, course, match, revision)
                         m += len(revision['add'])
@@ -734,16 +934,23 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
                 if option and not option.get('entry_source'):
                     _alias(conn, option['sense_uid'], match['sense_uid'])
                 if existing:
-                    new_test = bool(e.get('holdout')) and holdouts.install(conn, target, match['sense_uid'], e['holdout'])
+                    new_test = bool(e.get('holdout') or remove_holdout) and holdouts.install(conn, target, match['sense_uid'], e.get('holdout'))
                     updated += int(changed or new_test)
-                pending += int(not (match.get('gloss_zh','').strip() if mode == 'recognition' else usages.bridge_gloss(match)))
+                pending += int(not entry_gloss(match, mode))
+                words.append(match['headword'])
                 refs.append(match['sense_uid'])
         if refs:
+            saved = _book_holdouts(conn, target) if mode == 'recall' else {}
+            if saved:
+                _check_projected_holdouts(_book_examples(db, conn, target), saved)
             row = conn.execute('SELECT payload FROM book_meta WHERE book_id=?', (target,)).fetchone()
             old = json.loads(row[0]) if row else {}
             if meta or domain or level:
+                prior_course = _course_source(conn, target) if course else None
                 fields = {**meta, 'domain': domain or meta.get('domain',''), 'level': level or meta.get('level','')}
                 old.update({k:v for k,v in fields.items() if v and k not in ('title','lang','book_uid')})
+                if prior_course or course:
+                    old['course_source_uid'] = prior_course or course
                 conn.execute('INSERT OR REPLACE INTO book_meta VALUES(?,?)', (target, _json(old)))
             batch = dict(book_id=target, metadata=meta, fingerprint=result['fingerprint'], senses=refs,
                          blocked_count=result['blocked_count'], retired_examples=retired, restored_examples=restored)
@@ -764,7 +971,7 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
                 blocked_count=result['blocked_count'], retired_examples=retired, restored_examples=restored,
                 warnings=result['warnings'],
                 pending_count=pending, updated_count=updated, skipped_duplicates=skipped, errors=result['errors'],
-                error_count=len(result['errors']))
+                error_count=len(result['errors']), _words=list(dict.fromkeys(words)))
 
 
 def export_data(db, book_id):
@@ -775,6 +982,7 @@ def export_data(db, book_id):
             raise ValueError('词书不存在')
         row = conn.execute('SELECT payload FROM book_meta WHERE book_id=?', (book_id,)).fetchone()
         meta = json.loads(row[0]) if row else {}
+        meta.pop('course_source_uid', None)
         recognition = book['study_mode'] == 'recognition'
         meta.update(title=book['title'], lang=book['lang'], book_uid=book['portable_uid'] or book_id)
         if recognition:

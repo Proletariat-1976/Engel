@@ -1,0 +1,110 @@
+/* Portrait plate and facing text. Only the reading column scrolls. */
+html:has(dialog.biography[open]) { overflow:hidden; overscroll-behavior:none }
+dialog.biography {
+  --bio-gutter:clamp(28px,4vw,72px);
+  --bio-serif:Georgia,'Times New Roman','STSong','SimSun',serif;
+  --bio-cn:'Source Han Serif SC','Noto Serif SC','Songti SC','STSong','SimSun',serif;
+  --bio-plate:var(--sub-alt);
+  padding:0; border:0; max-width:none; max-height:none;
+  width:min(92vw,1280px); height:min(89dvh,850px);
+  background:var(--bg); color:var(--text); box-shadow:0 24px 90px #07171440;
+  overflow:hidden; overscroll-behavior:contain;
+}
+[data-theme=paper] dialog.biography { --bio-plate:#eeebdf }
+[data-theme=night] dialog.biography { --bio-plate:#11211f }
+dialog.biography[open] { display:grid; grid-template-columns:41% 59%; grid-template-rows:100% }
+dialog.biography::backdrop { background:rgba(15,26,22,.61); backdrop-filter:blur(5px) }
+.biography button { font:inherit; color:inherit; background:none; border:0; padding:0; cursor:pointer }
+.biography button:hover { color:var(--main) }
+.biography button:focus-visible { outline:2px solid var(--main); outline-offset:3px }
+.biography button:disabled { opacity:.35; cursor:default }
+.biography :is(.bio-tools,.bio-foot,.bio-switch,.bio-langs,.bio-size,.bio-dates,figcaption small) {
+  display:flex; align-items:center;
+}
+.biography figure {
+  margin:0; padding:clamp(22px,3vw,54px); min-height:0; min-width:0;
+  background:var(--bio-plate); border-right:1px solid var(--rule);
+  display:flex; flex-direction:column; justify-content:center; align-items:center;
+}
+.biography .bio-portrait { width:100%; min-height:0; display:flex; justify-content:center }
+.biography img { max-width:100%; max-height:100%; aspect-ratio:3/4; object-fit:contain; display:block }
+.biography figcaption {
+  text-align:center; margin-top:clamp(14px,2.5vh,32px);
+  font:italic clamp(19px,1.7vw,27px)/1.24 var(--bio-serif);
+}
+.biography figcaption small {
+  font:normal 11px Georgia,serif; color:var(--main); justify-content:center;
+  gap:1.2em; margin-bottom:1em; letter-spacing:.24em;
+}
+.biography figcaption small::before,.biography figcaption small::after { content:''; background:var(--rule); height:1px; width:3em }
+.biography figcaption:lang(zh) { font-family:var(--bio-cn); font-style:normal; letter-spacing:.14em }
+.biography .bio-reader { display:grid; grid-template-rows:auto minmax(0,1fr) auto; min-width:0; min-height:0 }
+.biography :is(.bio-tools,.bio-foot) {
+  margin:0 var(--bio-gutter); color:var(--muted); font-size:14px; justify-content:space-between; gap:1em;
+}
+.biography .bio-tools { border-bottom:1px solid var(--rule); height:clamp(54px,8.4vh,80px) }
+.biography .bio-langs { gap:1.15em }
+.biography .bio-langs button { padding:5px 0 }
+.biography :is([aria-pressed=true],[aria-current=true]) { color:var(--main); font-weight:600 }
+.biography .bio-size { margin-left:auto; font:17px Georgia,serif; gap:12px }
+.biography .bio-size button { min-height:32px; min-width:25px }
+.biography .bio-size::after { content:''; height:16px; border-right:1px solid var(--rule); margin-left:6px }
+.biography .bio-close { font:26px/1 Arial; margin-right:-6px; width:34px; height:34px; color:var(--text) }
+.biography .bio-scroll {
+  overflow:auto; overscroll-behavior:contain; overflow-anchor:none;
+  scrollbar-width:thin; scrollbar-color:var(--rule) transparent;
+  padding:0 var(--bio-gutter); outline:none; scroll-padding-top:1.5em;
+}
+.biography .bio-scroll:focus-visible { box-shadow:inset 2px 0 var(--rule) }
+.biography article {
+  --bio-body:calc(clamp(17px,1.32vw,20px) + var(--bio-zoom,0px));
+  max-width:37em; margin:auto; padding:clamp(28px,5vh,58px) 0 2em;
+  font:var(--bio-body)/1.98 var(--bio-cn); overflow-wrap:anywhere;
+}
+.biography article:is(:lang(en),:lang(de)) { font:calc(var(--bio-body) * 1.08)/1.7 Georgia,'Times New Roman',serif; hyphens:auto }
+.biography h1 { font:normal clamp(29px,2.85vw,46px)/1.38 var(--bio-serif); margin:0; letter-spacing:-.022em; text-wrap:balance }
+.biography article:lang(zh) h1 { font-family:var(--bio-cn); font-weight:600; letter-spacing:.045em }
+.biography article h1.bio-long { font-size:clamp(25px,2.15vw,35px); letter-spacing:0 }
+.biography .bio-dates { font:normal 15px Georgia,serif; color:var(--main); letter-spacing:.13em; margin:.9em 0 1.9em; gap:.9em }
+.biography .bio-dates::before { content:''; width:2.6em; height:1px; background:currentColor }
+.biography article p { margin:0 0 1.03em; text-wrap:pretty }
+.biography article:lang(zh) p { text-align:justify }
+.biography article h2 { font-size:1.2em; line-height:1.55; margin:1.9em 0 .7em; color:var(--pine); text-wrap:balance }
+.biography .bio-mask { word-break:break-all; font-family:monospace; letter-spacing:-.03em; color:var(--text) }
+.biography .bio-end { color:var(--main); text-align:center; font:22px Georgia,serif; margin:2em auto 1em }
+.biography .bio-foot { position:relative; border-top:1px solid var(--rule); min-height:clamp(54px,8vh,76px) }
+.biography .bio-progress { position:absolute; top:-1px; left:0; height:2px; background:var(--main) }
+.biography .bio-switch { justify-content:space-between; flex:1; gap:.5em }
+.biography .bio-switch button { padding:.6em 0; white-space:nowrap }
+.biography .bio-foot > button { font:21px Georgia,serif; padding:.3em; color:var(--pine) }
+@media (max-width:960px) {
+  dialog.biography[open] { grid-template-columns:36% 64%; --bio-gutter:28px; width:95vw }
+  .biography figure { padding:22px }
+  .biography .bio-langs { gap:10px }
+  .biography :is(.bio-tools,.bio-foot) { gap:8px }
+  .biography .bio-size { gap:6px }
+}
+@media (max-width:720px) {
+  dialog.biography[open] {
+    width:100vw; height:100dvh; --bio-gutter:clamp(15px,5vw,30px);
+    grid-template-columns:minmax(0,1fr); grid-template-rows:54px minmax(0,1fr) 56px;
+  }
+  .biography .bio-reader { display:contents }
+  .biography :is(.bio-tools,.bio-foot) { height:100%; min-height:0; font-size:13px }
+  .biography .bio-size { font-size:15px }
+  .biography .bio-size::after,.biography figcaption { display:none }
+  .biography .bio-foot > button { padding:3px }
+  .biography figure { background:none; border:none; padding:22px 0 0 }
+  .biography img { width:min(60%,26vh); height:auto }
+  .biography article { padding-top:22px }
+  .biography h1 { text-align:center; font-size:28px }
+  .biography .bio-dates { justify-content:center; margin:.8em 0 1.6em }
+  .biography .bio-dates::after { content:''; height:1px; width:2.6em; background:currentColor }
+  .biography .bio-langs { gap:9px }
+}
+@media (max-width:360px) {
+  .biography .bio-size { gap:2px }
+  .biography :is(.bio-tools,.bio-foot) { gap:3px }
+  .biography .bio-langs { gap:6px }
+  .biography .bio-foot > button { font-size:17px }
+}

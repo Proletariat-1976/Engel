@@ -38,7 +38,15 @@ app/core/catalog.py app/core/migrations.py app/core/exchange.py app/core/extensi
 app/plugins/__init__.py app/plugins/base.py app/plugins/english.py app/plugins/german.py app/plugins/registry.py
 frontend/index.html frontend/css/style.css frontend/js/api.js frontend/js/app.js
 frontend/js/placement.js frontend/js/timer.js frontend/js/catalog.js
-frontend/js/river.js frontend/js/lexicon.js frontend/css/reader.css
+frontend/js/cover.js frontend/js/cover-scope.js frontend/js/biography.js
+frontend/css/cover.css frontend/css/cover-scope.css frontend/css/biography.css
+frontend/css/EngelByline.woff2 frontend/css/EngelByline-OFL.txt
+frontend/css/EngelFolio.woff2 frontend/css/EngelFolio-OFL.txt
+frontend/css/prints/marx-engels.webp frontend/css/prints/marx.webp frontend/css/prints/engels.webp
+frontend/css/prints/lenin.webp frontend/css/prints/stalin.webp frontend/css/prints/mao.webp
+frontend/js/biographies/people.js frontend/js/biographies/marx.webp frontend/js/biographies/engels.webp
+frontend/js/biographies/lenin.webp frontend/js/biographies/stalin.webp frontend/js/biographies/mao.webp
+frontend/js/lexicon.js frontend/css/reader.css
 frontend/css/folio.css
 frontend/js/typography.js
 frontend/js/library.js

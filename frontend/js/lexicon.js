@@ -1,4 +1,4 @@
-import { esc } from './catalog.js';
+import { displayGloss, displayTranslation, esc } from './catalog.js';
 import { api } from './api.js';
 
 const row = (label, value) => value ? `<div class="note-row"><dt>${label}</dt><dd>${value}</dd></div>` : '';
@@ -22,7 +22,7 @@ export function comparison(groups = []) {
       const meta = [m.pos,m.cefr_level==='?'?'':m.cefr_level].filter(Boolean).map(esc).join(' · ');
       return `<div class="relation-member" ${m.current?'aria-current="true"':''}>
         <div>${title}<span class="relation-meta">${meta}</span></div>
-        <div>${esc(m.profile || m.cue_tag || m.gloss_zh)}</div></div>`;
+        <div>${esc(m.profile || m.cue_tag || displayGloss(m))}</div></div>`;
     }).join('');
     return `<section class="relation-group"><div class="relation-caption"><b>${label}</b>
       ${esc([group.title,group.condition].filter(Boolean).join(' · '))}</div>${lines}</section>`;
@@ -56,14 +56,26 @@ export function bindComparisons(openModal,sound,lang,notify) {
 export function readingNotes(info) {
   const family = info.family_notes || info.extra_fields?.family_notes;
   const related = Array.isArray(family) ? family.filter(n => n?.word).map(n =>
-    `<span><b>${esc(n.word)}</b>　${words([n.ipa, n.pos, n.meaning])}<br>${esc(n.example)}<br>${esc(n.translation)}</span>`
+    `<span><b>${esc(n.word)}</b>　${words([n.ipa, n.pos, n.meaning])}<br>${esc(n.example)}<br>${esc(displayTranslation(n))}</span>`
   ).join('') : '';
   const ipa = info.usage_ipa || info.extra_fields?.usage_ipa || {};
   const usages = info.usages || info.extra_fields?.usages;
-  const readings = Array.isArray(usages) ? usages.map(u =>
-    `<span><b>${esc(u.pos)}</b>　${ipa[u.id] ? esc(ipa[u.id]) + ' ' : ''}${esc(u.gloss_en || u.gloss_zh)}${u.gloss_l2 ? ' · ' + esc(u.gloss_l2) : ''}</span>`).join('') : '';
+  const readings = Array.isArray(usages) ? usages.map(u => {
+    const gloss = displayGloss(u);
+    return `<span><b>${esc(u.pos)}</b>　${ipa[u.id] ? esc(ipa[u.id]) + ' ' : ''}${esc(gloss)}${u.gloss_l2 && u.gloss_l2.trim() !== gloss ? ' · ' + esc(u.gloss_l2) : ''}</span>`;
+  }).join('') : '';
   const variants = info.spelling_variants || info.extra_fields?.spelling_variants?.[info.headword];
-  const content = row('等价拼写', words(variants)) + row('用法', readings) + row('同词族随学', related) + row('复数', words(info.plural)) + row('常用搭配', words(info.collocations)) +
+  const root = info.root_family;
+  const rootWord = root?.headword || info.extra_fields?.root_headword;
+  const rootGloss = root ? displayGloss(root) : '';
+  const rootParts = words(root?.principal_parts);
+  const rootNote = rootWord ? `<b>${esc(rootWord)}</b>${rootGloss ? `（${esc(rootGloss)}）` : ''}${rootParts ? `　·　${rootParts}` : ''}` : '';
+  const separable = info.separable ?? info.morphology?.separable;
+  const prefix = info.prefix || info.morphology?.prefix;
+  const friends = relations(info.false_friends || info.extra_fields?.false_friends);
+  const content = row('母词根', rootNote) + row('可分动词', separable ? (prefix ? `${esc(prefix)}-` : '可分') : '') +
+    row('<strong style="color:var(--warn)">假朋友</strong>', friends) + row('同源词', words(info.cognates)) +
+    row('等价拼写', words(variants)) + row('用法', readings) + row('同词族随学', related) + row('复数', words(info.plural)) + row('常用搭配', words(info.collocations)) +
     row('近义表达', relations(info.sense_synonyms)) + row('易混辨析', relations(info.confusables));
   return (content ? `<dl class="reading-notes">${content}</dl>` : '') + comparison(info.relation_groups);
 }
@@ -168,15 +180,22 @@ async function loadForecast(sheet, item) {
   } catch {panel.textContent='记忆预测暂不可用。';}
 }
 
+function entryNotes(entry, rootFamily = entry.root_family) {
+  return readingNotes({...entry, root_family:rootFamily, usages:[], collocations:entry.morphology?.collocations,
+    ...(entry.sense_uid ? {sense_synonyms:{}, confusables:{}} : {})});
+}
+
 function entrySheet(item, books, examples) {
   const e = item.entry, m = e.morphology || {};
   const labels = [e.pos, e.cefr_level === '?' ? '' : e.cefr_level, e.domain, e.frequency_rank ? `词频 #${e.frequency_rank}` : ''];
   const membership = books.filter(b=>item.book_ids.includes(b.id)).map(b=>b.title);
-  const notes = row('词形', forms(m)) + row('词源',esc(e.etymology_note)) + row('同源词', words(e.cognates));
+  const notes = row('词形', forms(m)) + row('词源',esc(e.etymology_note));
   const progress = item.cards.map(c => row(c.card_type === 'form_drill' ? '形态专项' : c.card_type === 'recognition' ? '阅读认读' : '概念回忆',
     `复习 ${Number(c.reps)} 次　·　遗忘 ${Number(c.lapses)} 次　·　${c.lifecycle_state==='active'?'下次 ':''}${esc(c.next_due_human)}`)).join('');
   const extra = e.extra_fields || {};
-  const usages = extra.usages?.length ? extra.usages : [{id:'', gloss_zh:e.gloss_zh, gloss_en:extra.gloss_en, gloss_l2:e.gloss_l2}];
+  const usageList = e.usages || extra.usages;
+  const usages = usageList?.length ? usageList : [{...e, id:''}];
+  const usageIpa = e.usage_ipa || extra.usage_ipa || {};
   const readings = usages.map((u,i)=>{
     const examplesHtml = examples.map(({c,sources},idx)=>{
       const owner = usages.findIndex(v=>v.id===c.usage_id);
@@ -184,23 +203,25 @@ function entrySheet(item, books, examples) {
       const parts = c.sentence.split('___');
       const sentence = parts.map((part,k) => esc(part)+(k<parts.length-1 ? `<mark class="answer-hl">${esc(c.blank_answers[k] || c.target_form)}</mark>` : '')).join('');
       return `<div class="folio-example"><div lang="${esc(e.lang)}">${sentence} <button type="button" class="audio-btn" data-read="${idx}">听例句</button></div>
-        <div class="folio-translation">${esc(c.translation_en || c.translation_zh)} <small>${words([...sources])}</small></div></div>`;
+        <div class="folio-translation">${esc(displayTranslation(c))} <small>${words([...sources])}</small></div></div>`;
     }).join('');
-    const ipa = extra.usage_ipa?.[u.id];
+    const ipa = usageIpa[u.id];
+    const gloss = displayGloss(u) || displayGloss(e);
     return `<section class="folio-sense" data-usage="${esc(u.id)}"><span class="folio-no">${i+1}.</span><div>
-      <h3>${esc(u.gloss_en || u.gloss_zh || e.gloss_zh || '待补全')} <em>${esc(u.pos || '')}</em> ${ipa ? `<span class="ipa-text">${esc(ipa)}</span>` : ''}</h3>
-      ${u.gloss_l2 ? `<p class="gloss-l2" lang="${esc(e.lang)}">${esc(u.gloss_l2)}</p>` : ''}
+      <h3>${esc(gloss || '待补全')} <em>${esc(u.pos || '')}</em> ${ipa ? `<span class="ipa-text">${esc(ipa)}</span>` : ''}</h3>
+      ${u.gloss_l2 && u.gloss_l2.trim() !== gloss ? `<p class="gloss-l2" lang="${esc(e.lang)}">${esc(u.gloss_l2)}</p>` : ''}
       ${examplesHtml}<div data-usage-notes></div></div></section>`;
   }).join('');
   return `<div class="folio-run"><div data-trail></div><span>${words(membership) || '未归类'}</span></div>
     <div class="lex-head"><h2 lang="${esc(e.lang)}">${esc(e.headword)}</h2><span class="ipa-text">${esc(e.ipa)}</span>
-      <button class="audio-btn" data-read-word>朗读</button><span data-sheet-actions></span></div>
+      <button type="button" class="audio-btn" data-read-word>朗读</button><span data-voice-slot></span><span data-sheet-actions></span></div>
     <div class="book-note">${words(labels)}</div>${readings}
     <div data-comparison aria-live="polite"></div>
     ${notes ? `<dl class="reading-notes">${notes}</dl>` : ''}
-    ${readingNotes({...e,usages:[],collocations:m.collocations,...(e.sense_uid ? {sense_synonyms:{},confusables:{}} : {})})}
+    <div data-entry-notes>${entryNotes(e)}</div>
     <div class="other-senses" aria-live="polite"></div>
     <details class="folio-progress"><summary>学习记录与记忆预测</summary><dl class="reading-notes">${stageNote(item)}${progress}</dl>
+    ${item.archived_example_count ? `<p class="book-note">另有 ${Number(item.archived_example_count)} 条旧例句，仅为保留历史引用，不在当前例句中展示。</p>` : ''}
     <section class="memory-forecast" aria-live="polite"></section></details>`;
 }
 
@@ -239,7 +260,7 @@ export function mountEntry(sheet, initial, books, sound, {dictionary=true, actio
     const other = sheet.querySelector('.other-senses');
     if (entries.length < 2) return;
     other.innerHTML = `其他义项　${entries.map(({entry:e},idx)=> entries[idx] === selected ? '' :
-      `<button class="text-btn accent" data-sense="${idx}">${esc(e.pos)} ${esc(e.gloss_zh || '待补全')} →</button>`).join('')}`;
+      `<button class="text-btn accent" data-sense="${idx}">${esc(e.pos)} ${esc(displayGloss(e) || '待补全')} →</button>`).join('')}`;
     other.querySelectorAll('[data-sense]').forEach(btn=>btn.onclick=()=>visit(entries[+btn.dataset.sense]));
   }
   function render(item, usage='') {
@@ -247,6 +268,8 @@ export function mountEntry(sheet, initial, books, sound, {dictionary=true, actio
     const seq = ++generation;
     const e = item.entry, examples = examplesFor(item,books);
     sheet.innerHTML = entrySheet(item,books,examples);
+    sound.stopSpeech();
+    sheet.querySelector('[data-voice-slot]').innerHTML = sound.voicePicker(e.lang);
     actions?.(item, sheet.querySelector('[data-sheet-actions]'));
     const trail = sheet.querySelector('[data-trail]');
     if (history.length) {
@@ -256,8 +279,10 @@ export function mountEntry(sheet, initial, books, sound, {dictionary=true, actio
       trail.querySelector('[data-first]')?.addEventListener('click',()=>{history.length=0;render(initial);});
     } else trail.textContent = `${sheet.querySelectorAll('[data-usage]').length} 个用法`;
     const panel = sheet.querySelector('[data-comparison]');
-    if (e.sense_uid) api.entryRelations(e.entry_source,e.id,dictionary).then(({groups,...legacy})=>{
-      if (panel.isConnected) placeComparisons(sheet, groups, legacy);
+    if (e.sense_uid) api.entryRelations(e.entry_source,e.id,dictionary).then(({groups,root_family,sense_synonyms,confusables})=>{
+      if (!panel.isConnected) return;
+      placeComparisons(sheet, groups, {sense_synonyms,confusables});
+      if (root_family) sheet.querySelector('[data-entry-notes]').innerHTML = entryNotes(e, root_family);
     }).catch(()=>{if(panel.isConnected) panel.textContent='同组辨析暂时无法读取';});
     loadForecast(sheet,item);
     const scroller = dialog || sheet.parentElement;
@@ -266,8 +291,9 @@ export function mountEntry(sheet, initial, books, sound, {dictionary=true, actio
       const to = [...sheet.querySelectorAll('[data-usage]')].find(p=>p.dataset.usage===usage);
       if (to && to !== sheet.querySelector('[data-usage]')) scroller.scrollTop += to.getBoundingClientRect().top-scroller.getBoundingClientRect().top-75;
     }
-    sheet.querySelector('[data-read-word]').onclick=()=>sound.speak(e.lang,e.headword,'word',{force:true});
-    sheet.querySelectorAll('[data-read]').forEach(btn=>btn.onclick=()=>sound.speak(e.lang,examples[+btn.dataset.read].text,'sentence',{force:true}));
+    sound.bindRead(sheet.querySelector('[data-read-word]'), e.lang, e.headword, 'word');
+    sheet.querySelectorAll('[data-read]').forEach(btn=>sound.bindRead(btn,e.lang,examples[+btn.dataset.read].text,'sentence'));
+    sound.bufferReadings();
     queueMicrotask(()=>siblings(item,seq).catch(()=>{
       if(seq===generation) sheet.querySelector('.other-senses').textContent='其他义项暂时无法读取';
     }));

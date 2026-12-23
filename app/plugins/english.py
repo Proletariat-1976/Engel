@@ -619,6 +619,12 @@ class EnglishPlugin(LanguagePlugin):
             require_retype=True,
         )
 
+    def audio_profile(self) -> dict[str, Any]:
+        return {
+            "kokoro_voice": "af_heart",
+            "wikimedia_lang": "En-us",
+        }
+
     def prompt_profile(self) -> dict[str, str]:
         return {
             "lang_focus": "英语（语种固定填 en）",
@@ -629,8 +635,32 @@ class EnglishPlugin(LanguagePlugin):
                 "4. 中文释义、外文释义与近义词辨析中绝对不要出现目标词拼写或直接泄露答案。\n"
             ),
             "examples": (
-                "===\n语种: en\n词目: <英语词目>\n释义: <一个义项>\n"
-                "例句: <场景一 ___> | <答案> | <译文> | | 0\n"
-                "例句: <场景二 ___> | <答案> | <译文> | | 0\n==="
+                "===\n"
+                "语种: en\n"
+                "词目: evidently\n"
+                "词性: adv.\n"
+                "级别: B2\n"
+                "音标: /ˈevɪdəntli/\n"
+                "释义: 明显地；显然（据迹象推断）\n"
+                "外文释义: used to say something appears true based on visible signs or evidence\n"
+                "词源: 拉丁语 ex-（出）+ videre（看见），与 evidence（证据）同源\n"
+                "例句: She was ___ exhausted after the overnight shift. | evidently | 经过通宵值班后，她显然精疲力竭了。 | | 0\n"
+                "近义词: obviously => obviously 偏重「一眼就能看出或常识显而易见」；目标词更偏向「从迹象、表现或证据中推断得出」。\n"
+                "近义词: clearly => clearly 侧重表达或画面「清晰不含糊」；目标词侧重基于线索作出的判断。\n"
+                "例句: ___, the committee had never read the revised annex. | Evidently | 显然，委员会从未读过修订后的附件。 | 句首大写 | 0\n"
+                "===\n"
+                "语种: en\n"
+                "词目: bear\n"
+                "词性: v.\n"
+                "级别: B2\n"
+                "音标: /beə(r)/\n"
+                "释义: 承受；忍受（成本、重担或痛苦）\n"
+                "外文释义: to accept, endure, or take responsibility for something heavy or unpleasant\n"
+                "词源: 古英语 beran（搬运、承受），与 burden（重担）同源\n"
+                "动词变化: irregular | bore | borne\n"
+                "例句: Small workshops cannot ___ the sudden rise in costs. | bear | 小型作坊承受不住成本的突然上涨。 | 原型 | 0\n"
+                "近义词: afford => afford 专指经济上「支付得起」；目标词更广，既能接成本也能接重担或痛苦。\n"
+                "例句: Throughout the crisis, local workers have ___ the heaviest burden. | borne | 危机期间当地工人承受了最沉重的负担。 | 现在完成时 | 1\n"
+                "==="
             ),
         }

@@ -20,12 +20,16 @@ class BookStore:
             return self.init_all()
         for plugin in registry.list_plugins():
             lang = plugin['code']
-            for kind, title in [('seed', '内置基础词'), ('personal', '个人词本')]:
-                conn.execute('INSERT OR IGNORE INTO books(id,lang,title,kind) VALUES (?,?,?,?)',
-                             (f'{kind}_{lang}', lang, title, kind))
+            conn.execute("INSERT OR IGNORE INTO books(id,lang,title,kind) VALUES (?,?,?,'personal')",
+                         (f'personal_{lang}', lang, '个人词本'))
         # Don't remove memberships or cascade-delete examples if a seed is retired.
+        retired = {row[0] for row in conn.execute("SELECT lang FROM books WHERE kind='seed' AND uninstalled=1")}
         seeds = [(f"seed_{r['lang']}", r['id'], self._level(r['cefr_level']))
-                 for r in conn.execute('SELECT id,lang,cefr_level FROM seed.entries') if registry.has(r['lang'])]
+                 for r in conn.execute('SELECT id,lang,cefr_level FROM seed.entries')
+                 if registry.has(r['lang']) and r['lang'] not in retired]
+        for lang in sorted({book_id.removeprefix('seed_') for book_id, _, _ in seeds}):
+            conn.execute("INSERT OR IGNORE INTO books(id,lang,title,kind) VALUES (?,?,?,'seed')",
+                         (f'seed_{lang}', lang, '内置基础词'))
         conn.executemany("""INSERT INTO book_entries VALUES (?,'seed',?,?)
             ON CONFLICT DO UPDATE SET level=excluded.level WHERE level!=excluded.level""", seeds)
         if not conn.execute("SELECT 1 FROM schema_meta WHERE key='books_initialized'").fetchone():
@@ -43,13 +47,15 @@ class BookStore:
         with self._connect_user() as conn:
             rows = conn.execute('''SELECT b.*, count(m.entry_id) AS total,
                     count(CASE WHEN b.level='' OR b.level=m.level THEN m.entry_id END) AS selected,
+                    count(CASE WHEN (b.level='' OR b.level=m.level) AND c.lang=b.lang
+                        AND c.lifecycle_state!='suspended' THEN 1 END) AS playable,
                     count(CASE WHEN c.reps>0 THEN 1 END) AS studied
                 FROM books b LEFT JOIN book_entries m ON b.id=m.book_id
                 LEFT JOIN cards c ON c.entry_source=m.entry_source AND c.entry_id=m.entry_id
                     AND c.card_type=CASE b.study_mode WHEN 'recognition' THEN 'recognition' ELSE 'concept_recall' END
                 WHERE b.lang=? AND b.uninstalled=0 GROUP BY b.id ORDER BY b.rowid''', (lang,))
             books = [dict(row) for row in rows]
-        return {'books': [b for b in books if b['kind'] != 'seed' or b['total']], 'sample': None}
+        return {'books': books, 'sample': None}
 
     @staticmethod
     def target_book(conn, lang, book_id=None):
@@ -96,20 +102,24 @@ class BookStore:
             (book_id, source, source, entry_id))
 
     def set_membership(self, book_id, source, entry_id, include):
-        with self._connect_user(write=True) as conn:
+        with self.study_transaction() as conn:
             entry = self.get_entry(source, entry_id)
             if not entry:
                 raise ValueError('词条不存在')
             self.target_book(conn, entry.lang, book_id)
             if include:
+                mode = self.book_mode(conn, book_id)
+                if mode == 'recognition' and not entry.gloss_zh.strip():
+                    raise ValueError('认读词条缺少中文释义，请先补全再归册')
                 self.link_entry(conn, book_id, source, entry_id, entry.cefr_level)
                 from app.core import usages
-                playable = entry.gloss_zh.strip() if self.book_mode(conn, book_id) == 'recognition' else usages.bridge_gloss(entry)
+                playable = entry.gloss_zh.strip() if mode == 'recognition' else usages.bridge_gloss(entry)
                 self.ensure_book_card(conn, book_id, source, entry_id, entry.lang, playable=playable)
             else:
                 self._retain_scope(conn, book_id, source, entry_id)
                 conn.execute('DELETE FROM book_entries WHERE book_id=? AND entry_source=? AND entry_id=?',
                              (book_id, source, entry_id))
+                self._end_removed_turns(conn, [entry.sense_uid])
             self.relations.refresh(conn,[entry.sense_uid])
 
     def save_book(self, lang, title, book_id=None, enabled=True, level='', study_mode=None):
@@ -135,6 +145,15 @@ class BookStore:
                              (book_id, lang, title, enabled, level, study_mode or 'recall'))
         return book_id
 
+    def update_book_scope(self, lang, changes: dict[str, bool]):
+        """Apply only the toggled switches; never overwrite unrelated shelf edits."""
+        with self.study_transaction() as conn:
+            result = conn.executemany('''UPDATE books SET enabled=?
+                WHERE id=? AND lang=? AND uninstalled=0''',
+                ((enabled, book_id, lang) for book_id, enabled in changes.items()))
+            if result.rowcount != len(changes):
+                raise ValueError('词书已移除或不属于当前语种，请重新打开训练范围')
+
     def delete_book(self, book_id):
         self.delete_books([book_id])
 
@@ -143,17 +162,15 @@ class BookStore:
         ids = list(dict.fromkeys(book_ids))
         if not ids:
             raise ValueError('请先选择词书')
-        with self._connect_user(write=True) as conn:
-            conn.execute('PRAGMA temp_store=MEMORY')
+        with self.study_transaction() as conn:
             self.relations.attach(conn)
-            conn.execute('BEGIN IMMEDIATE')
             rows = conn.execute("SELECT id,kind,lang,study_mode,uninstalled FROM books "
                                 "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchall()
             if len(rows) != len(ids) or any(
-                row['kind'] != 'custom' or (lang is not None and (row['lang'] != lang or row['uninstalled']))
+                row['kind'] not in ('custom', 'sample', 'seed') or (lang is not None and (row['lang'] != lang or row['uninstalled']))
                 for row in rows
             ):
-                raise ValueError('仅允许移除当前语种的自建或导入词书，请刷新书架后重试')
+                raise ValueError('仅允许移除当前语种的非个人词书，请刷新书架后重试')
             touched = set()
             for row in rows:
                 if row['uninstalled']:
@@ -162,13 +179,25 @@ class BookStore:
                 touched.update(r[0] for r in conn.execute('''SELECT sense_uid FROM book_entries
                     JOIN sense_index USING(entry_source,entry_id) WHERE book_id=?''', (book_id,)))
                 self._retain_scope(conn, book_id)
-                if row['study_mode'] == 'recognition':
+                if row['kind'] == 'seed' or row['study_mode'] == 'recognition':
                     conn.execute('UPDATE books SET enabled=0,uninstalled=1 WHERE id=?', (book_id,))
                     conn.execute('DELETE FROM book_entries WHERE book_id=?', (book_id,))
+                    if row['kind'] == 'seed':
+                        self.relations.unlink_book(book_id, conn=conn)
                 else:
                     conn.execute('DELETE FROM books WHERE id=?', (book_id,))
                     self.relations.unlink_book(book_id, conn=conn)
+            self._end_removed_turns(conn, touched)
             self.relations.refresh(conn, touched)
+
+    def _end_removed_turns(self, conn, senses):
+        from app.core.training import turn_source_available
+
+        turns = conn.execute(f'''SELECT c.*, t.payload AS turn, {IN_SCOPE} AS in_scope FROM study_turns t
+            JOIN cards c USING(card_id) JOIN sense_index s USING(entry_source,entry_id)
+            WHERE s.sense_uid IN (SELECT value FROM json_each(?))''', (json.dumps(list(senses)),)).fetchall()
+        conn.executemany('DELETE FROM study_turns WHERE card_id=?',
+                         ((r['card_id'],) for r in turns if not turn_source_available(self, r, conn=conn)))
 
     def edit_personal(self, entry_id, patch, translations):
         """Keep the gloss and its translations in one revision, never edit a course by alias."""
@@ -223,6 +252,7 @@ class BookStore:
     def import_batch(self, raw_text, lang, book_id=None, skip_duplicates=True, skip_stage0=False):
         from app.core.catalog import commit
         result = commit(self, raw_text, lang, book_id, skip_duplicates=skip_duplicates, skip_stage0=skip_stage0)
+        result.pop('_words')
         return result
 
     def attach_examples(self, conn, book_id, source, entry_id, contexts):
@@ -271,6 +301,21 @@ class BookStore:
         entry.contexts = [ctx for ctx in selected if ctx.sentence != '___'] or selected
         return entry
 
+    @staticmethod
+    def study_context_available(conn, source, entry_id, context_id):
+        notes = conn.execute('SELECT payload FROM context_meta WHERE context_id=?', (context_id,)).fetchone()
+        if notes and json.loads(notes[0]).get('_retired'):
+            return False
+        saved = conn.execute('''SELECT b.book_id FROM custom_contexts x LEFT JOIN book_contexts b ON b.context_id=x.id
+            WHERE x.id=? AND x.entry_source=? AND x.entry_id=?''', (context_id, source, entry_id)).fetchone()
+        if saved is None:
+            return source == 'seed'  # Seed rows have no custom book owner.
+        if not saved[0]:
+            return not notes or not json.loads(notes[0]).get('owner_book')
+        return bool(conn.execute(f'''SELECT 1 FROM book_entries m JOIN books b ON b.id=m.book_id
+            WHERE m.book_id=? AND m.entry_source=? AND m.entry_id=? AND {ENABLED} AND b.study_mode='recall' ''',
+            (saved[0], source, entry_id)).fetchone())
+
     def library_page(self, lang=None, search='', include_suspended=True, book_id='', level='',
                      offset=0, limit=50, study_only=False, *, for_export=False, lemma_uid='', sense_uid=''):
         """Page the dictionary before hydrating contexts, memberships or FSRS JSON."""
@@ -284,11 +329,20 @@ class BookStore:
         if lemma_uid:
             params['lemma'] = lemma_uid
             filters.append('s.lemma_uid=:lemma')
-        if search.strip():
-            filters.append("""(instr(fold(e.headword||' '||e.gloss_zh||' '||e.gloss_l2||' '||e.sense_key),:q)>0
+        if params['q']:
+            # English spelling fragments must not match prose. German uses English bridge glosses.
+            params['zh'] = any('\u3400' <= ch <= '\u9fff' for ch in params['q'])
+            filters.append("""(instr(fold(e.headword),:q)>0
+                OR ((:zh OR e.lang!='en') AND instr(fold(coalesce(e.gloss_zh,'')),:q)>0)
                 OR EXISTS (SELECT 1 FROM json_each(s.payload, '$.extra_fields.family_notes') n
-                    WHERE n.type='object' AND instr(fold(coalesce(json_extract(n.value,'$.word'),'')||' '||
-                        coalesce(json_extract(n.value,'$.meaning'),'')),:q)>0))""")
+                    WHERE n.type='object' AND (instr(fold(coalesce(json_extract(n.value,'$.word'),'')),:q)>0
+                        OR ((:zh OR e.lang!='en') AND instr(fold(coalesce(json_extract(n.value,'$.meaning'),'')),:q)>0)))
+                OR (e.lang!='en' AND (
+                    instr(fold(coalesce(json_extract(s.payload,'$.extra_fields.gloss_en'),'')),:q)>0
+                    OR instr(fold(coalesce(e.gloss_l2,'')),:q)>0
+                    OR instr(fold(e.sense_key),:q)>0
+                    OR EXISTS (SELECT 1 FROM json_each(s.payload,'$.extra_fields.usages') u
+                        WHERE u.type='object' AND instr(fold(coalesce(json_extract(u.value,'$.gloss_en'),'')),:q)>0))))""")
         if level and book_id in ('','unfiled'):
             filters.append('cefr(e.cefr_level)=:level')
         if book_id:
@@ -310,15 +364,23 @@ class BookStore:
             conn.create_function('cefr', 1, self._level)
             if not conn.in_transaction:
                 conn.execute('BEGIN')
+            # Prefer complete words across the entire filtered scope, before pagination.
+            exact = '''fold(trim(e.headword))=:q OR EXISTS (
+                SELECT 1 FROM json_each(s.payload, '$.extra_fields.family_notes') n
+                WHERE n.type='object' AND fold(trim(coalesce(json_extract(n.value,'$.word'),'')))=:q
+            )''' if params['q'] else '0'
             parts = []
             for src, table, ordering in [('seed','lex.entries','e.frequency_rank'),('custom','custom_entries','e.created_at')]:
                 # Unglossed senses belong to books before they have a card.
-                parts.append(f'''SELECT s.entry_source AS src,e.id,e.headword, {ordering} AS sort_key
+                parts.append(f'''SELECT s.entry_source AS src,e.id,e.headword, {ordering} AS sort_key, ({exact}) AS exact_word
                     FROM {table} e JOIN sense_index s ON s.entry_source='{src}' AND s.entry_id=e.id
                     LEFT JOIN cards c ON c.entry_source=s.entry_source AND c.entry_id=e.id
                     AND c.card_type=CASE (SELECT study_mode FROM books WHERE id=:book)
                         WHEN 'recognition' THEN 'recognition' ELSE 'concept_recall' END WHERE {" AND ".join(filters)}''')
             query = ' UNION ALL '.join(parts)
+            if params['q']:
+                query = f'''WITH matches AS ({query}) SELECT * FROM matches
+                    WHERE exact_word OR NOT EXISTS (SELECT 1 FROM matches WHERE exact_word)'''
             rows = conn.execute(f'''SELECT *,count(*) OVER () AS matched FROM ({query}) ORDER BY src DESC,
                 CASE WHEN src='seed' THEN sort_key END IS NULL,
                 CASE WHEN src='seed' THEN sort_key END,
@@ -353,6 +415,8 @@ class BookStore:
                         grouped[source,r['entry_id']]['contexts'].append(self._row_to_context(r,source))
                 for r in conn.execute('SELECT * FROM custom_contexts WHERE '+where+' ORDER BY inflection_tier,difficulty,created_at',args):
                     grouped[source,r['entry_id']]['contexts'].append(self._row_to_context(r,source))
+            book_mode = self.book_mode(conn, book_id) if book_id not in ('', 'unfiled') and conn.execute(
+                'SELECT 1 FROM books WHERE id=?', (book_id,)).fetchone() else None
             ids = [c.id for group in grouped.values() for c in group['contexts']]
             notes = {r[0]: json.loads(r[1]) for r in conn.execute(
                 'SELECT context_id,payload FROM context_meta WHERE context_id IN (SELECT value FROM json_each(?))',
@@ -365,6 +429,15 @@ class BookStore:
                     owner = notes.get(ctx.id, {}).get('owner_book')
                     if owner:
                         item['scopes'].setdefault(ctx.id, owner)
+                if not for_export:
+                    item['archived_example_count'] = sum(bool(notes.get(c.id, {}).get('_retired')) or
+                        (c.id in item['scopes'] and item['scopes'][c.id] not in item['book_ids']) for c in contexts)
+                    if book_mode:
+                        contexts = [c for c in contexts if item['scopes'].get(c.id,
+                            book_id if book_mode == 'recall' else None) == book_id]
+                    else:
+                        contexts = [c for c in contexts if c.id not in item['scopes'] or
+                                    item['scopes'][c.id] in item['book_ids']]
                 self._merge_whitelist(contexts,wl)
                 entry = self._row_to_entry(item.pop('record'),row['src'],contexts)
                 item['entry'] = enrich(conn, entry, item.pop('index'), notes).model_dump()
@@ -373,12 +446,14 @@ class BookStore:
     def reading_progress(self, lang):
         """Count each playable concept once even with overlapping book selections."""
         with self._connect_user() as conn:
-            rows = conn.execute(f'''WITH selected AS (SELECT b.id, b.rowid AS ord, b.title, b.level, c.card_id, c.reps
+            rows = conn.execute(f'''WITH selected AS (SELECT b.id, b.rowid AS ord, b.title, b.level,
+                    c.entry_source, c.entry_id, c.reps
                 FROM books b JOIN book_entries m ON b.id=m.book_id
                 JOIN cards c ON c.entry_source=m.entry_source AND c.entry_id=m.entry_id
                 WHERE b.lang=? AND c.lang=b.lang AND {ENABLED}
                 AND {MODE_MATCH} AND c.card_type!='form_drill' AND c.lifecycle_state!='suspended')
-                SELECT title,level,(SELECT count(DISTINCT card_id) FROM selected WHERE reps>0)
+                SELECT title,level,(SELECT count(*) FROM (
+                    SELECT DISTINCT entry_source,entry_id FROM selected WHERE reps>0))
                 FROM selected GROUP BY id ORDER BY ord''', (lang,)).fetchall()
         return dict(books=[dict(title=r[0], level=r[1]) for r in rows], studied=rows[0][2] if rows else 0)
 
@@ -428,7 +503,7 @@ class BookStore:
                     answered=json.dumps(list(answered)), excluded=json.dumps(list(excluded)))).fetchone())
 
     def candidates(self, lang, state, today, excluded, *, cutoff=None, limit=None,
-                   followups_only=None, early_after=None):
+                   followups_only=None, early_after=None, card_ids=None):
         where = ['c.lang=?','c.lifecycle_state=?','c.buried_until IS NOT ?',"c.card_type!='recognition'",IN_SCOPE,
                  'NOT EXISTS (SELECT 1 FROM placement_pending p WHERE p.card_id=c.card_id)']
         params = [lang,state,today]
@@ -446,11 +521,53 @@ class BookStore:
         if excluded:
             where.append('c.card_id NOT IN (SELECT value FROM json_each(?))')
             params.append(json.dumps(list(excluded)))
+        if card_ids is not None:
+            where.append('c.card_id IN (SELECT value FROM json_each(?))')
+            params.append(json.dumps(card_ids))
         order = 'encoded_at' if state == 'encoded_pending_first_test' else 'due_at'
         sql = f"SELECT c.* FROM cards c WHERE {' AND '.join(where)} ORDER BY {order},created_at,c.rowid LIMIT ?"
         with self._connect_user() as conn:
             for row in conn.execute(sql, (*params,limit if limit is not None else -1)):
                 yield self._row_to_card(row)
+
+    def next_new_preview(self, lang, today, excluded, batch_size, *, projected_recent=()):
+        """Space senses of the same lemma first, then avoid nearby synonym subgroups."""
+        cards = list(self.candidates(lang, 'new', today, excluded, limit=32))
+        if len(cards) < 2:
+            return cards[0] if cards else None
+        with self._connect_user() as conn:
+            recent = [r[0] for r in conn.execute('''SELECT card_id FROM study_events
+                WHERE lang=? AND kind='encoded' ORDER BY seq DESC LIMIT ?''', (lang, max(3, batch_size)))]
+            if projected_recent:
+                # Read-only lookahead: newest projected encodings precede persisted ones.
+                recent = [*reversed(projected_recent), *recent][:max(3, batch_size)]
+            if not recent:
+                return cards[0]
+            ids = json.dumps(recent + [c.card_id for c in cards])
+            lemmas = dict(conn.execute('''SELECT c.card_id,s.lemma_uid
+                FROM cards c JOIN sense_index s USING(entry_source,entry_id)
+                WHERE c.card_id IN (SELECT value FROM json_each(?))''', (ids,)))
+            recent_lemmas = {lemmas[cid] for cid in recent if cid in lemmas}
+            different = [c for c in cards if lemmas.get(c.card_id) not in recent_lemmas]
+            # If every candidate matches a recent lemma, keep the queue moving.
+            pool = different or cards
+            if len(pool) == 1 or not self.relations:
+                return pool[0]
+            self.relations.attach(conn)
+            groups = {}
+            for cid, gid in conn.execute('''SELECT DISTINCT c.card_id,r.cluster_id
+                FROM cards c JOIN sense_index s USING(entry_source,entry_id)
+                JOIN network.net_refs r USING(sense_uid)
+                JOIN network.net_groups g USING(cluster_id)
+                WHERE c.card_id IN (SELECT value FROM json_each(?))
+                AND json_extract(g.payload,'$.kind')='Subgroup'
+                AND EXISTS (SELECT 1 FROM json_each(g.payload,'$.members') m
+                    WHERE json_extract(m.value,'$.member_ref.sense_uid')=s.sense_uid
+                    AND NOT coalesce(json_extract(m.value,'$.candidate_only'),0))''',
+                    (ids,)):
+                groups.setdefault(cid, set()).add(gid)
+        blocked = set().union(*(groups.get(cid, ()) for cid in recent))
+        return next((c for c in pool if not blocked.intersection(groups.get(c.card_id, ()))), pool[0])
 
     def in_scope(self, card_id):
         with self._connect_user() as conn:

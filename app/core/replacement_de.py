@@ -31,24 +31,28 @@ _PREPS = _AKK | _DAT | _TWO_WAY
 _OBJECT_VERBS = set('brauchen brauche brauchst braucht brauchte suchen suche sucht kaufen kaufe kauft sehe siehst sieht habe hast hat haben nehme nimmt möchte möchten gibt'.split())
 _PRONOUNS = {'mir','dir','ihm','ihnen','mich','dich','ihn','uns','euch','sie','es','ihr'}
 _WORD = re.compile(r'[^\W_]+')
+_PLURAL_QUANTIFIERS = {'einige', 'mehrere', 'manche'}
 _GOV = {'helfen':'dat','unterstützen':'akk','antworten':'dat','folgen':'dat','danken':'dat',
         'fragen':'akk','kennen':'akk','besuchen':'akk'}
 
 
 @lru_cache(maxsize=4096)
 def _lookup(lemma, gender=''):
-    path = paths.LEXICONS_DIR / 'de-replacements.db'
-    if not path.is_file():
-        return {}
-    try:
-        with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as conn:
-            if conn.execute('PRAGMA user_version').fetchone()[0] != 1:
-                return {}
-            row = (conn.execute('SELECT forms FROM nouns WHERE lemma=? AND gender=?', (lemma, gender))
-                   if gender else conn.execute('SELECT forms FROM verbs WHERE lemma=?', (lemma,))).fetchone()
-            return json.loads(row[0]) if row else {}
-    except (sqlite3.Error, ValueError):
-        return {}
+    for root in (paths.LEXICONS_DIR, paths.ASSETS_DIR/'build/output'):
+        path = root/'de-replacements.db'
+        if not path.is_file():
+            continue
+        try:
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro',uri=True)) as conn:
+                if conn.execute('PRAGMA user_version').fetchone()[0]!=1:
+                    continue
+                row = (conn.execute('SELECT forms FROM nouns WHERE lemma=? AND gender=?',(lemma,gender))
+                       if gender else conn.execute('SELECT forms FROM verbs WHERE lemma=?',(lemma,))).fetchone()
+                if row:
+                    return json.loads(row[0])
+        except (sqlite3.Error,ValueError):
+            continue
+    return {}
 
 
 def _words(text):
@@ -63,6 +67,8 @@ def morphology(headword, morph=None, pos=''):
     m = dict(morph or {})
     head = headword.partition('+')[0].strip()
     parts = head.split()
+    if pos == 'determiner' and head.lower() in _PLURAL_QUANTIFIERS:
+        m['plural_quantifier'] = head.lower()
     if len(parts)==2 and parts[0].lower() in ('der','das','die'):
         m.setdefault('gender',parts[0].lower())
     if m.get('gender') and parts:
@@ -71,6 +77,14 @@ def morphology(headword, morph=None, pos=''):
                                        m.get('case_gov') or m.get('pres_3sg') or not pos and head.endswith(('en','eln','ern'))):
         m.setdefault('infinitive',head.lower())
     return m
+
+
+def weak_singular_forms(lemma, plural):
+    """Accusative/dative and genitive, without assuming a plural is taught."""
+    if lemma.lower() in {'gedanke', 'wille', 'glaube', 'name', 'funke', 'friede'}:
+        return lemma + 'n', lemma + 'ns'
+    oblique = lemma + 'n' if lemma.lower() == 'herr' else plural or lemma + ('n' if lemma.endswith('e') else 'en')
+    return oblique, oblique
 
 
 def noun_forms(m):
@@ -82,11 +96,11 @@ def noun_forms(m):
     # Portable book fallback when the optional corpus isn't packaged.
     plural = str(m.get('plural') or '').removeprefix('die ')
     weak = m.get('weak') or lemma in ('Mensch','Student','Junge','Kollege','Herr','Kunde','Patient')
-    oblique = ('Herrn' if lemma=='Herr' else plural or lemma+'en') if weak else lemma
+    oblique, genitive = weak_singular_forms(lemma, plural) if weak else (lemma, lemma)
     forms = {lemma:['noms']}
     forms.setdefault(oblique,[]).extend(['akks','dats'])
     if weak or gender=='die':
-        forms[oblique].append('gens')
+        forms.setdefault(genitive,[]).append('gens')
     else:
         if not lemma.endswith(('ß','s','z','x')):
             forms[lemma+'s'] = ['gens']
@@ -192,7 +206,8 @@ def verb_forms(m):
     inf = str(m.get('infinitive') or '').lower()
     if not inf:
         return {}
-    forms = dict(_lookup(inf))
+    # A lemma-only index cannot distinguish stressed and unstressed homographs.
+    forms = {} if m.get('explicit_paradigm_required') else dict(_lookup(inf))
     forms[inf] = [*forms.get(inf,[]),'inf']
     if len(forms)==1 and inf.endswith('en'):
         prefix = str(m.get('prefix') or '')
@@ -218,10 +233,18 @@ def _prefix(m,forms):
                  str(m.get('infinitive','')).startswith(text.split()[1])), '')
 
 
+def _quantifier_forms(m):
+    # Parallel plural slots: nominative/accusative, dative, genitive.
+    head = m.get('plural_quantifier')
+    return (head, head + 'n', head + 'r') if isinstance(head, str) and head in _PLURAL_QUANTIFIERS else ()
+
+
 def matches_surface(answer,m,ascii_ok):
     parts = answer.split()
     if not parts:
         return False
+    if forms := _quantifier_forms(m):
+        return answer.lower() in forms
     if m.get('gender'):
         if len(parts)>2 or (len(parts)==2 and not _det(parts[0])):
             return False
@@ -235,6 +258,8 @@ def matches_surface(answer,m,ascii_ok):
 
 def surfaces(sentence,target,tm,cm):
     parts = _words(target)
+    if (source := _quantifier_forms(tm)) and (other := _quantifier_forms(cm)):
+        return [other[source.index(target.lower())]] if target.lower() in source else []
     if cm.get('gender'):
         if not parts:
             return []
@@ -404,6 +429,13 @@ def check_german_replacement(sentence,candidate,target,*,candidate_morph=None,ta
     if left and left[-1] in {str(w).lower() for w in (rules.get('forbidden_left') or [])}:
         return Derivation('miss','空前结构不满足子组共同条件')
     candidate, target = ' '.join(_words(candidate)), ' '.join(_words(target))
+    if _quantifier_forms(tm) and _quantifier_forms(cm):
+        expected = surfaces(sentence, target, tm, cm)
+        if not expected:
+            return Derivation('unknown', '未识别的复数限定词形式')
+        if candidate not in expected:
+            return Derivation('miss', '限定词的格位与题面不符')
+        return Derivation('valid_synonym', '复数限定词保留原句格位')
     if cm.get('gender') or tm.get('gender'):
         return _noun_check(before,after,target,candidate,cm,tm,rules,ascii_ok)
     return _verb_check(before,after,candidate,target,cm,tm,rules,ascii_ok,sentence.count('___')==2)

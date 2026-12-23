@@ -88,6 +88,26 @@ function personalEditor(item, openModal, reload, notify) {
   });
 }
 
+function recognitionEditor(item, book, openModal, refresh, notify) {
+  const contexts = item.entry.contexts.filter(c=>item.scopes[c.id]===book.id);
+  openModal(`编辑认读例句 · ${book.title}`, `<div class="book-form">${contexts.map((c,i)=>`<form class="book-form" data-example="${i}">
+    <label>完整例句 <input class="input" name="sentence" required value="${esc(c.sentence)}"></label>
+    <label>中文译文 <input class="input" name="translation_zh" required value="${esc(c.translation_zh)}"></label>
+    <button type="submit" class="btn btn-primary">保存第 ${i+1} 句</button></form>`).join('')}</div>`, (body,close)=>{
+    for (const form of body.querySelectorAll('form[data-example]')) form.onsubmit = async event=>{
+      event.preventDefault();
+      const btn = form.querySelector('button');
+      btn.disabled = true;
+      try {
+        const c = contexts[Number(form.dataset.example)];
+        await api.reviseContext(c.id, {sentence:form.elements.sentence.value.trim(), translation_zh:form.elements.translation_zh.value.trim()});
+        close();
+        refresh();
+      } catch (err) {btn.disabled=false;notify(err.message);}
+    };
+  });
+}
+
 export function bindIndex(items, books, sound, openModal, refresh, notify, active, select) {
   const index = document.getElementById('lib-list-slot');
   const reader = document.getElementById('lib-reader');
@@ -103,12 +123,24 @@ export function bindIndex(items, books, sound, openModal, refresh, notify, activ
       slot.insertAdjacentHTML('beforeend','<button class="text-btn accent" data-personal-edit>编辑词条</button>');
       slot.querySelector('[data-personal-edit]').onclick = ()=>personalEditor(item,openModal,refresh,notify);
     }
+    for (const book of books.filter(b=>b.study_mode==='recognition' && e.contexts.some(c=>item.scopes[c.id]===b.id))) {
+      const btn = document.createElement('button');
+      btn.className = 'text-btn accent';
+      btn.textContent = `编辑认读例句 · ${book.title}`;
+      btn.onclick = ()=>recognitionEditor(item,book,openModal,refresh,notify);
+      slot.append(btn);
+    }
   }
   function display(i, explicit) {
     buttons.forEach((btn,k)=>btn.setAttribute('aria-current', String(i===k)));
     select(items[i].entry.sense_uid);
     reader.innerHTML = '<button class="text-btn accent index-return" type="button">‹ 返回索引</button><article class="lex-sheet"></article>';
-    reader.querySelector('.index-return').onclick = ()=>{grid.classList.remove('reading');buttons[i].focus();};
+    reader.querySelector('.index-return').onclick = ()=>{
+      grid.classList.remove('reading');
+      buttons[i].focus();
+      sound.stopSpeech();
+      sound.bufferReadings();
+    };
     grid.classList.toggle('reading',explicit);
     mountEntry(reader.querySelector('article'),items[i],books,sound,{actions});
     if (explicit && matchMedia('(max-width:900px)').matches) reader.querySelector('.index-return').focus({preventScroll:true});

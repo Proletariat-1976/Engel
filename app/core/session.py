@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import random
 import threading
+from copy import copy, deepcopy
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -16,7 +18,7 @@ from app.core.database import DatabaseManager, local_day_start_utc_iso, utc_now_
 from app.core.models import AppSettings, CardRecord, ContextItem, CuePayload, EntryItem, GradeResult
 from app.core import holdouts, progression
 from app.core.relation_grading import apply_relations
-from app.core.training import Training, PendingRetest, atomic, record
+from app.core.training import Training, PendingRetest, atomic, load_turn, record
 from app.core.usages import bridge_gloss, bridge_only, for_context, cue_gloss
 from app.plugins.base import synonym_retry
 from app.core.scheduler import (
@@ -33,14 +35,28 @@ from app.plugins.registry import registry
 SHORT_STEP_LEARN_AHEAD_SECONDS = 600  # 10 min Anki-style learn-ahead for 5-min relearning cards
 
 
+@dataclass
+class _AudioWindow:
+    """Selections assumed finished for lookahead only. Never persisted or sent to the page."""
+    settings: AppSettings
+    summary: dict[str, Any]
+    answered: set[str]
+    retests: set[str]
+    skipped: set[str] = field(default_factory=set)
+    encoded: list[str] = field(default_factory=list)
+
+
 class SessionManager(Training):
     """Orchestrates active study sessions across HTTP calls."""
+
+    _rng = random
 
     def __init__(self, db: DatabaseManager) -> None:
         self.db = db
         self._lock = threading.RLock()
         self._retest_queue: list[PendingRetest] = []
         self._stage0_draining: dict[str, bool] = {}
+        self._stage0_order: dict[str, list[str]] = {}
         self._new_introduced_today_date: str = today_local_str()
         self._new_introduced_today_counts: dict[str, int] = {}
         with db._connect_user() as conn:
@@ -154,11 +170,13 @@ class SessionManager(Training):
                     examples=[dict(sentence=c.sentence, translation_zh=c.translation_zh,
                                    collocation_hint=c.collocation_hint) for c in entry.contexts])
 
-    def _recognition_item(self, lang, now, settings, summary, *, new=False):
+    def _recognition_item(self, lang, now, settings, summary, *, new=False, window=None):
         counts = summary.get('recognition', {})
         if not counts.get('new_available' if new else 'due_reviews'):
             return None
         for card in self.db.recognition_candidates(lang, now, new=new):
+            if window and card.card_id in window.skipped:
+                continue
             payload = self._recognition_payload(card)
             if payload is None:
                 continue
@@ -166,6 +184,8 @@ class SessionManager(Training):
                 lifecycle_state=card.lifecycle_state, stage=1, unlocked_tier=0, lang=lang,
                 entry_source=card.entry_source, entry_id=card.entry_id, entry_type='word_sense',
                 pos=payload['pos'], cefr_level='', blank_count=0, recognition=payload).model_dump()
+            if window:  # Scheduling intervals can consume FSRS fuzzing randomness.
+                return dict(status='item', cue=cue, recognition_new=new)
             engine = self._fsrs(settings)
             cue['intervals'] = [format_interval_human(engine.review(card.model_copy(deep=True), rating,
                                 settings, now=now)[0].due_at, now) for rating in range(1,5)]
@@ -222,7 +242,7 @@ class SessionManager(Training):
                 eligible = rotated
 
         # Prefer newly unlocked tier occasionally when multiple tiers exist
-        return random.choice(eligible)
+        return self._rng.choice(eligible)
 
     def _reading_notes(self, entry: EntryItem, usage_id: str = '') -> dict[str, Any]:
         # Only for preview and reveal, not the blind recall cue.
@@ -269,7 +289,7 @@ class SessionManager(Training):
     ) -> CuePayload:
         entry = self._study_entry(card)
         plugin = registry.get(entry.lang)
-        root_entry = self.db.find_root_entry(entry.lang, entry.root_entry_id)
+        root_entry = self.db.resolve_root_entry(entry)
 
         if card.lifecycle_state == "new" and card.card_type == "concept_recall":
             return self._preview_cue(plugin, card, entry, root_entry)
@@ -306,7 +326,7 @@ class SessionManager(Training):
                 and not is_retest
                 and settings.bare_cue_probability > 0
                 and (progression.prior_state(card, self.db.get_latest_review_log_for_card(card.card_id)).get('just_promoted')
-                     or random.random() < settings.bare_cue_probability)
+                     or self._rng.random() < settings.bare_cue_probability)
             ):
                 mode = "bare_cue"
             else:
@@ -356,16 +376,21 @@ class SessionManager(Training):
         force_cooldown_bypass: bool = False,
         lang: str | None = None,
         study_filter: str = 'all',
+        *, window: _AudioWindow | None = None,
     ) -> dict[str, Any]:
         with self._lock:
-            settings = self.db.get_settings()
+            settings = window.settings if window else self.db.get_settings()
             target_lang = self._resolve_lang(lang, langs, settings)
             now = datetime.now(timezone.utc)
             today = today_local_str()
-            summary, answered, retest_ids = self._study_queue(target_lang, settings, today, now, study_filter)
+            if window:
+                summary, answered = window.summary, window.answered
+                retest_ids = window.retests | window.skipped
+            else:
+                summary, answered, retest_ids = self._study_queue(target_lang, settings, today, now, study_filter)
             if study_filter == 'recognition':
-                return (self._recognition_item(target_lang, now, settings, summary)
-                        or self._recognition_item(target_lang, now, settings, summary, new=True)
+                return (self._recognition_item(target_lang, now, settings, summary, window=window)
+                        or self._recognition_item(target_lang, now, settings, summary, new=True, window=window)
                         or dict(status='done', queue_summary=summary))
             at_limit = summary['review_remaining'] == 0
 
@@ -399,6 +424,8 @@ class SessionManager(Training):
                     WHERE c.lang=? AND c.card_type!='recognition' AND c.lifecycle_state IN ('active','encoded_pending_first_test')
                     AND c.buried_until IS NOT ? ORDER BY t.rowid DESC''',(target_lang,today)).fetchall()
             for row in open_cards:
+                if window and row[0] in window.skipped:
+                    continue
                 card = self.db.get_card(row[0])
                 early = False
                 if (card.lifecycle_state == 'active' and card.card_type == 'concept_recall'
@@ -430,14 +457,22 @@ class SessionManager(Training):
                     "queue_summary": summary,
                 }
 
-            if study_filter == 'all' and (recognition := self._recognition_item(target_lang, now, settings, summary)):
+            if study_filter == 'all' and (recognition := self._recognition_item(target_lang, now, settings, summary, window=window)):
                 return recognition
 
             # 3. Micro-batch Stage 0 loop (per-language isolated, excluding retest queue & buried!)
             batch_size = settings.stage0_batch_size
-            pending_stage0 = list(self.db.candidates(target_lang, 'encoded_pending_first_test',
-                                                      today, retest_ids, limit=batch_size))
+            order = self._stage0_order.get(target_lang, [])
             avail_new = summary['new_available']
+            if order:
+                eligible = {card.card_id: card for card in self.db.candidates(
+                    target_lang, 'encoded_pending_first_test', today, retest_ids, card_ids=order)}
+                order = [cid for cid in order if cid in eligible]
+                if not order:
+                    self._stage0_order.pop(target_lang, None)
+                    self._stage0_draining[target_lang] = False
+            pending_stage0 = list(eligible.values()) if order else list(self.db.candidates(
+                target_lang, 'encoded_pending_first_test', today, retest_ids, limit=batch_size))
 
             if not pending_stage0:
                 self._stage0_draining[target_lang] = False
@@ -453,7 +488,17 @@ class SessionManager(Training):
 
             if should_drill_stage0:
                 self._stage0_draining[target_lang] = True
-                card = pending_stage0[0]
+                if not order:
+                    eligible = {card.card_id: card for card in pending_stage0}
+                    original = list(eligible)
+                    order = original.copy()
+                    self._rng.shuffle(order)
+                    if len(order) > 1 and order == original:
+                        # Don't reproduce preview order, especially in a two-card batch.
+                        swap = self._rng.randrange(1, len(order))
+                        order[0], order[swap] = order[swap], order[0]
+                self._stage0_order[target_lang] = order
+                card = eligible[order[0]]
                 cue = self._build_cue_for_card(card, settings, hint_level=0, forced_mode="cloze")
                 return {
                     "status": "item",
@@ -463,11 +508,15 @@ class SessionManager(Training):
                 }
 
             # 4. Introduce next new word inside this language's Stage 0 micro-batch
-            card = next(self.db.candidates(target_lang, 'new', today, retest_ids, limit=1), None) if avail_new else None
+            card = self.db.next_new_preview(target_lang, today, retest_ids, batch_size,
+                projected_recent=window.encoded if window else ()) if avail_new else None
             if card:
                 cue = self._build_cue_for_card(card, settings, hint_level=0)
                 target_size = min(batch_size, len(pending_stage0) + avail_new)
                 current_index = len(pending_stage0) + 1
+                if window:
+                    current_index += len(window.encoded)
+                    target_size = min(batch_size, target_size + len(window.encoded))
                 return {
                     "status": "item",
                     "cue": cue.model_dump(),
@@ -521,12 +570,111 @@ class SessionManager(Training):
                         cue = self._build_cue_for_card(card, settings)
                         return dict(status='item', cue=cue.model_dump(), queue_summary=summary, early_review=True)
 
-            if study_filter == 'all' and (recognition := self._recognition_item(target_lang, now, settings, summary, new=True)):
+            if study_filter == 'all' and (recognition := self._recognition_item(target_lang, now, settings, summary, new=True, window=window)):
                 return recognition
             return {
                 "status": "done",
                 "queue_summary": summary,
             }
+
+    def _audio_texts(self, cue, *, current):
+        """Resolve speech only on the server; never add filled answers to blind cues."""
+        lang = cue['lang']
+        if cue['mode'] == 'recognition':
+            yield lang, cue['recognition']['headword'], 'word'
+            return
+        if cue['mode'] == 'stage0_encode':
+            preview = cue['encode_preview']
+            yield lang, preview['headword'], 'word'
+            sample = preview.get('sample_context') or {}
+            if sample.get('sentence_filled'):
+                yield lang, sample['sentence_filled'], 'sentence'
+            return
+        entry = self.db.study_entry(cue['entry_source'], cue['entry_id'])
+        if entry is None:
+            return
+        yield lang, entry.headword, 'word'
+        cid = cue['context_id']
+        if not current:
+            # An interrupted turn resumes its original context, not the random draw.
+            with self.db._connect_user() as conn:
+                turn = load_turn(conn, cue['card_id'])
+            if turn:
+                cid = turn['context_id']
+        if not cid:
+            return
+        if cid.startswith(holdouts.PREFIX):
+            # Do not cache an unseen holdout before the actual turn is opened.
+            if not current:
+                return
+            ctx = holdouts.lookup(self.db, self.db.get_card(cue['card_id']), entry, resume_id=cid)
+        else:
+            ctx = next((c for c in entry.contexts if c.id == cid), None)
+        if ctx:
+            filled = ctx.sentence
+            for answer in ctx.blank_answers or [ctx.target_form]:
+                filled = filled.replace('___', answer, 1)
+            yield lang, filled, 'sentence'
+
+    def audio_lookahead(self, item, settings, study_filter='all') -> list[tuple[str, str, str]]:
+        """Current card + up to three likely successors, never issuing another turn.
+
+        Reuse the real selector on a private copy of its mutable state. Stop at the
+        new-card batch boundary: the next quiz order isn't committed yet. Ratings,
+        retries and time can change the forecast; every real draw refreshes it.
+        """
+        if item.get('status') != 'item':
+            return []
+        with self._lock:
+            preview = copy(self)
+            # The worker only shares the database; never hold the session lock for
+            # a forecast query, or a slow disk would also delay the next answer.
+            preview._lock = threading.RLock()
+            preview._stage0_draining = self._stage0_draining.copy()
+            preview._stage0_order = deepcopy(self._stage0_order)
+            preview._retest_queue = deepcopy(self._retest_queue)
+            preview._rng = random.Random(0)
+            preview._rng.setstate(self._rng.getstate())
+        return preview._forecast_audio(item, settings, study_filter)
+
+    def _forecast_audio(self, item, settings, study_filter):
+        lang = item['cue']['lang']
+        summary = deepcopy(item['queue_summary'])
+        answered = (self.db.daily_answers(lang, local_day_start_utc_iso())[2]
+                    if settings.daily_review_mode != 'due' else set())
+        window = _AudioWindow(settings, summary, answered, self._queued_retest_ids(lang))
+        warm = list(self._audio_texts(item['cue'], current=True))
+        for _ in range(3):
+            cue = item['cue']
+            cid = cue['card_id']
+            window.skipped.add(cid)
+            if cue['mode'] == 'stage0_encode':
+                if item['stage0_batch']['is_last_in_batch']:
+                    break
+                window.encoded.append(cid)
+                summary['new_available'] -= 1
+            elif cue['mode'] == 'recognition':
+                counts = summary['recognition']
+                new = item.get('recognition_new', not counts['due_reviews'])
+                counts['new_available' if new else 'due_reviews'] -= 1
+            else:
+                if (summary['review_remaining'] and cue['card_type'] == 'concept_recall'
+                        and cue['lifecycle_state'] == 'active' and cid not in answered | window.retests):
+                    summary['review_remaining'] -= 1
+                    if item.get('early_review'):
+                        summary['early_reviews'] = max(0, summary['early_reviews'] - 1)
+                self._tick_retest_gaps(cid, lang)
+                card = self.db.get_card(cid)
+                if card is None:
+                    break
+                window.skipped.update(c.card_id for c in self.db.get_sibling_cards(card)
+                                      if c.card_type != 'recognition')
+                self._retest_queue = [r for r in self._retest_queue if r.card_id not in window.skipped]
+            item = self._select_item(lang=lang, study_filter=study_filter, window=window)
+            if item['status'] != 'item':
+                break
+            warm.extend(self._audio_texts(item['cue'], current=False))
+        return list(dict.fromkeys(warm))
 
     # ------------------------------------------------------------------
     # Stage 0 encoding completion & progressive hints
@@ -566,12 +714,12 @@ class SessionManager(Training):
             if entry is None:
                 raise ValueError("词条不存在")
             plugin = registry.get(entry.lang)
-            root_entry = self.db.find_root_entry(entry.lang, entry.root_entry_id)
+            root_entry = self.db.resolve_root_entry(entry)
             cue = self._preview_cue(plugin, card, entry, root_entry)
             return {"cue": cue.model_dump()}
 
     def _hint_entry(self, card, context_id):
-        """Resolve the same reading for a new or restored Chinese aid, including holdouts."""
+        """Resolve the same reading for a new or restored bridge aid, including holdouts."""
         entry = self._study_entry(card)
         if (context_id or '').startswith(holdouts.PREFIX):
             context = holdouts.lookup(self.db, card, entry, resume_id=context_id)
@@ -590,6 +738,7 @@ class SessionManager(Training):
         is_retest: bool = False,
         retest_reason: str | None = None,
         chinese: bool = False,
+        bridge: bool = False,
     ) -> dict[str, Any]:
         if mode == "stage0_encode":
             raise ValueError("盲测阶段不支持请求编码预览")
@@ -597,12 +746,18 @@ class SessionManager(Training):
         card = self.db.get_card(card_id)
         if card is None:
             raise ValueError("卡片不存在")
-        if chinese:
+        if chinese or bridge:
             entry = self._hint_entry(card, context_id)
-            if (not entry.gloss_l2.strip() or not entry.gloss_zh.strip() or entry.extra_fields.get('bridge_lang') == 'en'
-                    or card.card_type != 'concept_recall' or card.stage < 2 or not settings.auto_stage2_enabled):
+            gloss = bridge_gloss(entry)
+            english = entry.extra_fields.get('bridge_lang') == 'en'
+            if english and not bridge:
                 raise ValueError('本题没有可切换的中文提示')
-            return {'gloss_zh': entry.gloss_zh}
+            if (not entry.gloss_l2.strip() or not gloss or not settings.auto_stage2_enabled
+                    or card.card_type != 'concept_recall' or card.stage not in (2, 3)
+                    or mode not in ('cloze', 'bare_cue')
+                    or (english and (entry.lang != 'de' or entry.cefr_level not in ('B1', 'B2', 'C1', 'C2')))):
+                raise ValueError('本题没有可切换的桥接释义')
+            return {'gloss_en' if english else 'gloss_zh': gloss}
         level = max(0, min(2, int(next_hint_level)))
         cue = self._build_cue_for_card(
             card,
@@ -633,7 +788,7 @@ class SessionManager(Training):
             filled = context.sentence
             for ans in blank_answers:
                 filled = filled.replace("___", ans, 1)
-        root_entry = self.db.find_root_entry(entry.lang, entry.root_entry_id)
+        root_entry = self.db.resolve_root_entry(entry)
         plugin = registry.get(entry.lang)
         preview = plugin.build_stage0_preview(entry, root_entry)
         return {
@@ -645,6 +800,8 @@ class SessionManager(Training):
             "bridge_lang": entry.extra_fields.get('bridge_lang', 'zh'),
             "gloss_bridge": bridge_gloss(entry),
             **{k: preview[k] for k in ('spelling_variants', 'false_friends', 'usage_ipa') if preview.get(k)},
+            **{k: preview[k] for k in ('infinitive', 'separable', 'prefix', 'case_gov', 'comparative', 'superlative')
+               if entry.lang == 'de' and preview.get(k)},
             "etymology_note": entry.etymology_note,
             "cognates": entry.cognates,
             "principal_parts": preview.get("principal_parts", []),
@@ -668,8 +825,28 @@ class SessionManager(Training):
                 sib.buried_until = today
                 self.db.update_card(sib)
 
-    def _resolve_form_drill_owner(self, entry: EntryItem) -> EntryItem:
-        """If entry shares identical headword/morphology with its root_entry_id, reuse the root's form_drill."""
+    def _resolve_form_drill_owner(self, entry: EntryItem, *, urgent: bool = False) -> EntryItem | None:
+        if entry.lang == 'de':
+            plugin = registry.get('de')
+            if plugin.supports_form_drill(entry):
+                return entry
+            if entry.extra_fields.get('aux_diverged') is True or entry.morphology.get('gender'):
+                return None
+            root = self.db.resolve_root_entry(entry)
+            if root is None or not plugin.supports_form_drill(root):
+                return None
+            if root.headword.strip().lower() == entry.headword.strip().lower():
+                return root if plugin.same_form_drill_reading(entry, root) else None
+            # A strong derived verb shares both natural and error-driven unlocks.
+            # A valency frame can only route a stem slip, not unlock by stability.
+            child_aux = entry.morphology.get('perfekt_aux')
+            if child_aux and child_aux != root.morphology.get('perfekt_aux'):
+                return None
+            if urgent or (entry.entry_type == 'word_sense' and plugin.is_strong_verb(entry) and child_aux):
+                return root
+            return None
+
+        # Preserve the legacy same-headword local-root convention for other plugins.
         if not entry.root_entry_id:
             return entry
         root = self.db.find_root_entry(entry.lang, entry.root_entry_id)
@@ -685,10 +862,16 @@ class SessionManager(Training):
         entry: EntryItem,
         urgent_tomorrow: bool = False,
     ) -> bool:
-        owner = self._resolve_form_drill_owner(entry)
+        owner = self._resolve_form_drill_owner(entry, urgent=urgent_tomorrow)
+        if owner is None:
+            return False
         plugin = registry.get(owner.lang)
         if not plugin.supports_form_drill(owner):
             return False
+        if owner.lang == 'de' and (owner.entry_source, owner.id) != (entry.entry_source, entry.id):
+            root_card = self.db.get_card_by_entry(owner.entry_source, owner.id, 'concept_recall')
+            if not root_card or root_card.lifecycle_state == 'suspended':
+                return False
         drill = self.db.get_card_by_entry(owner.entry_source, owner.id, "form_drill")
         tomorrow = tomorrow_utc_iso()
         today = today_local_str()
@@ -716,8 +899,11 @@ class SessionManager(Training):
 
     def _sync_related(self, card, entry, rating, evidence):
         """Reverse only effects owned by this review, never a subsequent study action."""
+        supports = registry.get(entry.lang).supports_form_drill(entry)
+        if entry.lang == 'de' and card.card_type == 'concept_recall' and not supports:
+            supports = self._resolve_form_drill_owner(entry) is not None
         unlock = (not evidence.get('trigger_form') and should_unlock_form_drill(
-            card,entry,registry.get(entry.lang).supports_form_drill(entry)))
+            card,entry,supports))
         previous = evidence.get('related')
         if previous:
             if ('tier' in previous and rating>=3) or ('tier' not in previous and unlock):
@@ -746,6 +932,7 @@ class SessionManager(Training):
         elif unlock:
             if self._wake_or_unlock_form_drill(card,entry):
                 owner = self._resolve_form_drill_owner(entry)
+                assert owner is not None
                 drill = self.db.get_card_by_entry(owner.entry_source,owner.id,'form_drill')
                 evidence['related'] = dict(id=drill.card_id,stamp=drill.updated_at)
 
@@ -765,6 +952,7 @@ class SessionManager(Training):
         reveal: bool = False,
         used_audio: bool = False,
         used_chinese: bool = False,
+        used_bridge: bool = False,
         pasted: bool = False,
         used_text: bool = False,
         synonym_streak: int = 0,
@@ -851,6 +1039,8 @@ class SessionManager(Training):
                 aids.add('audio')
             if used_chinese:
                 aids.add('zh')
+            if used_bridge:
+                aids.add('bridge')
             if used_text or hint_level == 1:
                 aids.add('text')
             if hint_level == 2:
@@ -946,6 +1136,8 @@ class SessionManager(Training):
             # A morphology error is an observation, independent of a later rating correction.
             woke_form_drill = bool(not was_form_drill and grade.trigger_form_drill and
                                    self._wake_or_unlock_form_drill(card,entry,urgent_tomorrow=True))
+            if entry.lang == 'de' and woke_form_drill:
+                grade.feedback_detail += ' 形态卡已排入明日。'
             self._sync_related(card,entry,rating,evidence)
             log_id = self.db.insert_review_log(dict(
                 card_id=card.card_id, context_id=context.id if context else None, reviewed_at=now.isoformat(),

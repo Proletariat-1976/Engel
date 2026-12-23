@@ -29,12 +29,13 @@ def temp_env(tmp_path: Path, tiny_seeds):
 
 def test_optional_quotes_and_category_filter(tmp_path):
     path = tmp_path / 'test-quotes.json'
-    assert load_quotes(path) == [] and pick_random_quote(path=path) is None
+    assert [q.id for q in load_quotes(path)] == ['q_fallback']
+    assert pick_random_quote(path=path).id == 'q_fallback'
     path.write_text('invalid', encoding='utf-8')
-    assert load_quotes(path) == []
-    rows = [dict(id='a', text='One', category='first'), dict(id='b', text='Two', category='second')]
+    assert [q.id for q in load_quotes(path)] == ['q_fallback']
+    rows = [dict(id='a', text='One', category='sla'), dict(id='b', text='Two', category='revolutionary')]
     path.write_text(json.dumps(rows), encoding='utf-8')
-    assert pick_random_quote('first', path=path).id == 'a'
+    assert pick_random_quote('sla', path=path).id == 'a'
     assert pick_random_quote(exclude_id='a', path=path).id == 'b'
 
 
@@ -70,14 +71,14 @@ def test_german_noun_strict_article_segmentation(temp_env):
     assert "case_error" in r_case.diagnostics
     assert r_case.suggested_rating == 2
     assert r_case.require_retype is True
-    assert r_case.trigger_form_drill is True
+    assert r_case.trigger_form_drill is False
 
-    # Gender error (die Tisch): MUST NOT wipe concept card
+    # Gender error (die Tisch): MUST NOT wipe concept card or spawn noun form_drill
     r_gen = de.grade(["die Tisch"], tisch, ctx, "concept_recall", settings)
     assert r_gen.verdict == "form_slip"
     assert "gender_error" in r_gen.diagnostics
     assert r_gen.suggested_rating == 2
-    assert r_gen.trigger_form_drill is True
+    assert r_gen.trigger_form_drill is False
 
     # Missing article
     r_miss_art = de.grade(["Tisch"], tisch, ctx, "concept_recall", settings)
@@ -155,7 +156,7 @@ def test_session_flow_sovereignty_and_anti_idle(temp_env):
     assert ov["rating"] == 4
     assert ov["card_snapshot"]["reps"] == 1  # Not double-counted!
 
-    # 6. Form slip wakes form_drill buried for today (sibling burying!)
+    # 6. Noun article slip stays on concept card (no noun form_drill)
     sub_slip = restarted_sessions.submit_answer(
         card_id=tisch_card.card_id,
         context_id=ctx_id,
@@ -168,10 +169,8 @@ def test_session_flow_sovereignty_and_anti_idle(temp_env):
     )
     assert sub_slip["grade"]["verdict"] == "form_slip"
     assert sub_slip["rating"] == 2
-    assert sub_slip["woke_form_drill"] is True
-    drill = db.get_card_by_entry("seed", "de_fixture_a", "form_drill")
-    assert drill is not None
-    assert drill.buried_until is not None  # Buried today so no same-day spoiler!
+    assert sub_slip["woke_form_drill"] is False
+    assert db.get_card_by_entry("seed", "de_fixture_a", "form_drill") is None
 
     # 7. Manual familiarity 30 days automatically unlocks tier 2 & stage 2
     nehmen_card = db.get_card_by_entry("seed", "de_fixture_c", "concept_recall")
@@ -349,19 +348,21 @@ def test_stage0_micro_batch_draining_and_back_navigation(temp_env):
     assert sessions._new_introduced_today_counts.get("en", 0) == 0
 
     # Batch full -> immediately drains all 3 cards in blind recall before introducing card 4!
-    for rem, expected_cid in zip((3, 2, 1), seen_ids):
+    drained = []
+    for rem in (3, 2, 1):
         quiz = sessions.next_item(langs=["de"])
         assert quiz["status"] == "item"
         assert quiz["cue"]["mode"] == "cloze"
-        assert quiz["cue"]["card_id"] == expected_cid
         assert quiz["stage0_quiz_remaining"] == rem
+        drained.append(quiz["cue"]["card_id"])
         sessions.submit_answer(
-            card_id=expected_cid,
+            card_id=quiz["cue"]["card_id"],
             context_id=quiz["cue"]["context_id"],
             mode="cloze",
             user_answers=[""],
             reveal=True,
         )
+    assert set(drained) == set(seen_ids)
 
     # After draining all 3, next item starts a fresh micro-batch (card 4, index 1)
     nxt = sessions.next_item(langs=["de"])

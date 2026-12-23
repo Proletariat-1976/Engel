@@ -418,85 +418,6 @@ code {
   flex-wrap: wrap;
 }
 
-/* ------------------------------------------------------------------
- * View 1: Cover (Book Epigraph Page — zero KPI cards)
- * ------------------------------------------------------------------ */
-
-.cover-wrap {
-  width: 100%;
-  max-width: clamp(640px, 64vw, 1040px);
-  margin: auto;
-  padding: 3.5vh 0 5.5vh;
-  display: flex;
-  flex-direction: column;
-  gap: 1.75rem;
-}
-
-.epigraph {
-  margin: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 0.9rem;
-}
-
-.quote-text {
-  font-family: var(--font-serif);
-  font-size: clamp(1.32rem, calc(0.95rem + 0.52 * var(--u)), 1.85rem);
-  line-height: 1.82;
-  margin: 0;
-  color: var(--text);
-  letter-spacing: 0.01em;
-}
-
-.quote-translation {
-  margin: 0;
-  font-size: 0.98rem;
-  line-height: 1.75;
-  color: var(--muted);
-}
-
-.quote-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  margin-top: 0.25rem;
-}
-
-.quote-source {
-  font-size: 0.92rem;
-  color: var(--sub);
-  font-family: var(--font-serif);
-}
-
-.cover-metrics {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 0.5rem 1.5rem;
-  font-family: var(--font-mono);
-  font-size: 0.88rem;
-  color: var(--sub);
-}
-
-.cover-metrics strong {
-  color: var(--text);
-  font-weight: 600;
-  margin-left: 0.25rem;
-}
-
-.cover-metrics .num-main strong {
-  color: var(--main);
-}
-
-.cover-controls {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 1rem;
-}
-
 .lang-switch {
   display: flex;
   align-items: center;
@@ -524,11 +445,6 @@ code {
 .lang-link.selected {
   color: var(--text);
   border-bottom-color: var(--main);
-}
-
-.cover-footnote {
-  font-size: 0.8rem;
-  color: var(--sub);
 }
 
 /* ------------------------------------------------------------------
