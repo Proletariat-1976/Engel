@@ -95,9 +95,9 @@ def test_batch_drain_survives_restart(study):
 
 def test_override_reverses_automatic_unlock_only(tiny_seeds):
     db=DatabaseManager();db.init_all();sm=SessionManager(db)
-    cid=db.get_card_by_entry('seed','de_fixture_a','concept_recall').card_id
-    def drill(): return db.get_card_by_entry('seed','de_fixture_a','form_drill')
-    r=sm.submit_answer(cid,'de_fixture_a_c1','cloze',['der Tisch'])
+    cid=db.get_card_by_entry('seed','de_fixture_c','concept_recall').card_id
+    def drill(): return db.get_card_by_entry('seed','de_fixture_c','form_drill')
+    r=sm.submit_answer(cid,'de_fixture_c_c1','cloze',['nehmen'])
     sm.override_review_rating(r['log_id'],4)
     assert drill()
     original=drill()

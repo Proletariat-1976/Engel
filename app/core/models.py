@@ -176,6 +176,7 @@ class AppSettings(BaseModel):
     bare_cue_probability: float = Field(default=0.35, ge=0.0, le=1.0)
     german_ascii_grading: bool = False
     quote_category: QuoteCategoryFilter = "all"
+    pinned_quote_id: str | None = None
     theme: Literal["serika", "paper", "night", "gruvbox", "dark", "light"] = "paper"
     current_lang: str = "en"
     active_langs: list[str] = Field(default_factory=lambda: ["en"])

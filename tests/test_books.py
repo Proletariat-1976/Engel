@@ -186,7 +186,7 @@ def test_same_sense_shared_with_book_specific_examples(client):
     assert client.put(f'/api/books/{a}/member',json=dict(entry_source='custom',entry_id=eid,include=True)).is_success
     assert db.in_scope(card.card_id)
     assert db.library_page('en','INK')[0][0]['book_ids']==[a]
-    assert client.delete('/api/books/seed_en').status_code==400
+    assert client.delete('/api/books/personal_en').status_code==400
     assert client.put(f'/api/books/{a}/member',json=dict(entry_source='seed',entry_id='de_fixture_a',include=True)).status_code==400
     export = client.get('/api/backup/export').json()
     assert export['books'] and export['book_entries'] and export['schema_version']==7
@@ -311,7 +311,7 @@ def test_batch_removal_checks_whole_selection_and_keeps_reviews(client):
     client.app.state.sessions.submit_answer(card.card_id,ctx.id,'cloze',['ink'])
     progress = db.get_card(card.card_id)
     url = '/api/books/remove'
-    for bad in ['missing', 'personal_en', 'seed_en', other]:
+    for bad in ['missing', 'personal_en', 'seed_de', other]:
         assert client.post(url, json=dict(lang='en', ids=[a, bad])).status_code == 400
         assert db.library_page('en', book_id=a)[1] == 1
     client.post(url, json=dict(lang='en', ids=[a,b])).raise_for_status()

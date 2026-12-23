@@ -33,6 +33,12 @@ DE_ARTICLES = {
     "ein", "eine", "einen", "einem", "einer", "eines",
 }
 DE_NOM_ARTICLES = {"der", "die", "das"}
+DE_STRONG_VERBS = {"strong", "mixed", "irregular", "modal"}
+DE_PRINCIPAL_PART_KEYS = ("pres_3sg", "praeteritum", "perfekt_aux", "partizip_ii")
+DE_PERFECT_AUX_FORMS = {
+    "haben", "habe", "hast", "hat", "habt", "hatte", "hattest", "hatten", "hattet",
+    "sein", "bin", "bist", "ist", "sind", "seid", "war", "warst", "waren", "wart",
+}
 DE_PREPOSITIONS_AND_PREFIXES = {
     "an", "auf", "aus", "bei", "bis", "durch", "für", "gegen", "in", "mit",
     "nach", "ohne", "über", "um", "unter", "von", "vor", "zu", "ab", "ein",
@@ -100,84 +106,86 @@ class GermanPlugin(LanguagePlugin):
     special_chars = ["ä", "ö", "ü", "ß", "Ä", "Ö", "Ü"]
     supports_ascii_grading = True
 
+    @staticmethod
+    def is_strong_verb(entry: EntryItem) -> bool:
+        return (not entry.morphology.get("gender")
+                and entry.morphology.get("verb_class") in DE_STRONG_VERBS)
+
+    def _verb_form_error_tag(self, entry: EntryItem) -> str:
+        if not self.is_strong_verb(entry):
+            return "tense_error"
+        if entry.morphology.get("verb_class") == "irregular":
+            return "irregular_verb_error"
+        return "strong_verb_stem_error"
+
+    @staticmethod
+    def has_root_reference(entry: EntryItem) -> bool:
+        return bool(entry.root_entry_id or entry.extra_fields.get("root_sense_uid"))
+
+    @staticmethod
+    def same_form_drill_reading(entry: EntryItem, root: EntryItem) -> bool:
+        """Same spelling is insufficient to share the paradigm of a different reading."""
+        def pronunciations(item):
+            extra = item.extra_fields
+            scoped = extra.get("usage_ipa") or {}
+            base = extra.get("_base_ipa", item.ipa)
+            return {ipa.strip() for ipa in [base, *scoped.values()] if ipa.strip()}
+
+        keys = (*DE_PRINCIPAL_PART_KEYS, "prefix", "separable")
+        return (all(entry.morphology.get(key) == root.morphology.get(key) for key in keys)
+                and pronunciations(entry) == pronunciations(root))
+
     def supports_form_drill(self, entry: EntryItem) -> bool:
-        morph = entry.morphology or {}
-        # Nouns with gender (plural optional for singular-only nouns like die See)
-        if morph.get("gender") and (morph.get("lemma") or " " in entry.headword):
-            return True
-        # Strong / mixed / irregular verbs (explicitly skips regular weak verbs!)
-        if morph.get("verb_class") in {"strong", "mixed", "irregular"}:
-            if morph.get("pres_3sg") and morph.get("praeteritum") and morph.get("partizip_ii"):
-                return True
-        return False
+        morph = entry.morphology
+        return (self.is_strong_verb(entry) and entry.entry_type == "word_sense"
+                and "+" not in entry.headword
+                and morph.get("perfekt_aux") in ("hat", "ist")
+                and all(isinstance(morph.get(key), str) and morph[key].strip() for key in DE_PRINCIPAL_PART_KEYS)
+                and (not self.has_root_reference(entry) or entry.extra_fields.get("aux_diverged") is True))
 
     def _get_form_drill_fields(self, entry: EntryItem) -> tuple[str, list[dict[str, str]]]:
-        morph = entry.morphology or {}
-        if morph.get("gender") and (morph.get("lemma") or " " in entry.headword):
-            lemma = morph.get("lemma") or entry.headword.split(" ")[-1]
-            plural_norm = _normalize_plural_expected(str(morph.get("plural") or ""))
-            fields = [
+        if not self.supports_form_drill(entry):
+            raise ValueError("该词条没有独立形态专项")
+        morph = entry.morphology
+        inf = morph.get("infinitive") or entry.headword
+        gloss = bridge_gloss(entry) or entry.gloss_l2
+        gloss_note = f"（{gloss}）" if gloss else ""
+        verb_label = "不规则动词" if morph.get("verb_class") == "irregular" else "强变化动词"
+        return (
+            f"{verb_label}四主干专项 —— 原型 {inf}{gloss_note}，请补齐三项核心主干：",
+            [
                 {
-                    "key": "nom_sg",
-                    "label": "单数第一格（冠词 + 名词）",
-                    "placeholder": "如 der Tisch",
-                    "expected": f"{morph['gender']} {lemma}",
-                }
-            ]
-            if plural_norm:
-                fields.append(
-                    {
-                        "key": "plural",
-                        "label": "复数形式（die + 复数）",
-                        "placeholder": "如 die Tische",
-                        "expected": plural_norm,
-                    }
-                )
-                prompt = f"名词形态专项 —— 请写出「{entry.gloss_zh}」的第一格定冠词+名词及复数形式："
-            else:
-                prompt = f"名词形态专项 —— 请写出「{entry.gloss_zh}」的第一格定冠词+名词（通常仅用单数）："
-            return prompt, fields
-        if morph.get("verb_class") in {"strong", "mixed", "irregular"}:
-            aux = morph.get("perfekt_aux", "hat")
-            p2 = morph.get("partizip_ii", "")
-            inf = morph.get("infinitive") or entry.headword
-            return (
-                f"强变化动词四主干专项 —— 原型 {inf}（{entry.gloss_zh}），请补齐三项核心主干：",
-                [
-                    {
-                        "key": "pres_3sg",
-                        "label": "现在时三单 (er/sie/es)",
-                        "placeholder": "如 nimmt / nimmt mit",
-                        "expected": str(morph.get("pres_3sg", "")),
-                    },
-                    {
-                        "key": "praeteritum",
-                        "label": "过去时 (Präteritum)",
-                        "placeholder": "如 nahm / nahm mit",
-                        "expected": str(morph.get("praeteritum", "")),
-                    },
-                    {
-                        "key": "perfekt",
-                        "label": "完成时（助动词 + 过去分词）",
-                        "placeholder": "如 hat genommen / ist gefahren",
-                        "expected": f"{aux} {p2}".strip(),
-                    },
-                ],
-            )
-        return "", []
+                    "key": "pres_3sg",
+                    "label": "现在时三单 (er/sie/es)",
+                    "placeholder": "现在时第三人称单数",
+                    "expected": str(morph["pres_3sg"]),
+                },
+                {
+                    "key": "praeteritum",
+                    "label": "过去时 (Präteritum)",
+                    "placeholder": "简单过去时",
+                    "expected": str(morph["praeteritum"]),
+                },
+                {
+                    "key": "perfekt",
+                    "label": "完成时（助动词 + 过去分词）",
+                    "placeholder": "助动词 + 过去分词",
+                    "expected": f"{morph['perfekt_aux']} {morph['partizip_ii']}",
+                },
+            ],
+        )
 
     def build_stage0_preview(
         self, entry: EntryItem, root_entry: EntryItem | None = None
     ) -> dict[str, Any]:
         morph = entry.morphology or {}
-        principal_parts: list[str] = []
-        if morph.get("pres_3sg") and morph.get("praeteritum") and morph.get("partizip_ii"):
-            aux = morph.get("perfekt_aux", "hat")
-            principal_parts = [
-                str(morph.get("pres_3sg")),
-                str(morph.get("praeteritum")),
-                f"{aux} {morph.get('partizip_ii')}",
-            ]
+
+        def parts(m):
+            if not all(m.get(key) for key in DE_PRINCIPAL_PART_KEYS):
+                return []
+            return [str(m["pres_3sg"]), str(m["praeteritum"]), f"{m['perfekt_aux']} {m['partizip_ii']}"]
+
+        principal_parts = parts(morph)
         noun_forms = None
         if morph.get("gender"):
             lemma = morph.get("lemma") or entry.headword.split(" ")[-1]
@@ -187,9 +195,10 @@ class GermanPlugin(LanguagePlugin):
                 "gender": str(morph["gender"]),
             }
         sample_ctx = None
-        if entry.contexts:
-            tier0 = [c for c in entry.contexts if c.inflection_tier == 0]
-            ctx = tier0[0] if tier0 else entry.contexts[0]
+        contexts = [c for c in entry.contexts if not c.id.startswith('bare:') and c.sentence.strip() != '___']
+        if contexts:
+            tier0 = [c for c in contexts if c.inflection_tier == 0]
+            ctx = tier0[0] if tier0 else contexts[0]
             filled = ctx.sentence
             for ans in ctx.blank_answers or [ctx.target_form]:
                 filled = filled.replace("___", ans, 1)
@@ -202,18 +211,16 @@ class GermanPlugin(LanguagePlugin):
         root_family = None
         if root_entry:
             rm = root_entry.morphology or {}
-            root_parts = []
-            if rm.get("pres_3sg") and rm.get("praeteritum") and rm.get("partizip_ii"):
-                root_parts = [
-                    str(rm.get("pres_3sg")),
-                    str(rm.get("praeteritum")),
-                    f"{rm.get('perfekt_aux', 'hat')} {rm.get('partizip_ii')}",
-                ]
             root_family = {
                 "headword": root_entry.headword,
                 "gloss_zh": root_entry.gloss_zh,
-                "principal_parts": root_parts,
+                "gloss_bridge": bridge_gloss(root_entry),
+                "principal_parts": parts(rm),
             }
+        else:
+            root_headword = entry.extra_fields.get("root_headword")
+            if isinstance(root_headword, str) and root_headword.strip():
+                root_family = {"headword": root_headword.strip(), "principal_parts": []}
         return {
             "headword": entry.headword,
             "ipa": entry.ipa,
@@ -225,12 +232,16 @@ class GermanPlugin(LanguagePlugin):
             "gloss_bridge": bridge_gloss(entry),
             "false_friends": entry.extra_fields.get('false_friends', {}),
             "usages": entry.extra_fields.get('usages', []),
+            "usage_ipa": entry.extra_fields.get('usage_ipa', {}),
             "etymology_note": entry.etymology_note,
             "cognates": entry.cognates,
             "verb_class": morph.get("verb_class"),
+            "infinitive": morph.get("infinitive"),
             "separable": bool(morph.get("separable")),
             "prefix": morph.get("prefix"),
             "case_gov": morph.get("case_gov"),
+            "comparative": morph.get("comparative"),
+            "superlative": morph.get("superlative"),
             "principal_parts": principal_parts,
             "noun_forms": noun_forms,
             "root_family": root_family,
@@ -290,6 +301,8 @@ class GermanPlugin(LanguagePlugin):
                 mode="form_drill",
                 gloss_zh=entry.gloss_zh,
                 gloss_l2=entry.gloss_l2,
+                bridge_lang=entry.extra_fields.get('bridge_lang', 'zh'),
+                gloss_bridge=bridge_gloss(entry),
                 form_prompt=prompt,
                 form_fields=[{"key": f["key"], "label": f["label"], "placeholder": f["placeholder"]} for f in fields],
                 blank_count=len(fields),
@@ -305,6 +318,9 @@ class GermanPlugin(LanguagePlugin):
         assert context is not None
         entry = for_context(entry, context)
         bridge_lang = entry.extra_fields.get('bridge_lang', 'zh')
+        if (card.stage >= 2 and bridge_lang == 'en' and entry.cefr_level in ('B1', 'B2', 'C1', 'C2')
+                and not entry.gloss_l2.strip()):
+            raise ValueError(f'德语 {entry.cefr_level} 词卡缺少 gloss_l2，不能用英文桥接替代德语释义')
         show_bridge = (card.stage < 2 and mode != 'bare_cue') or not entry.gloss_l2.strip()
         definitions = dict(bridge_lang=bridge_lang, bridge_only=bridge_only(entry), zh_only=zh_only(entry),
                            gloss_bridge=cue_gloss(entry, bridge_gloss(entry)) if show_bridge else None,
@@ -380,7 +396,7 @@ class GermanPlugin(LanguagePlugin):
             blank_placeholders=placeholders,
             tense_hint=context.tense_hint,
             **definitions,
-            collocation_hint=context.collocation_hint if hint_level >= 1 else None,
+            # Cloze collocations are already scrubbed in hint_texts. Never send a second raw copy.
             special_chars=self.special_chars,
             hint_level=hint_level,
             hint_texts=hint_texts,
@@ -410,11 +426,9 @@ class GermanPlugin(LanguagePlugin):
             if val:
                 raw = str(val).lower().strip()
                 forms.add(raw)
-                parts = raw.split(" ")
-                first = parts[0]
+                # The detached prefix in "nimmt mit" is not a stem on its own.
+                first = raw.partition(" ")[0]
                 forms.add(first)
-                if len(parts) > 1:
-                    forms.add(parts[-1])
                 # 2sg from pres_3sg (nimmt -> nimmst, fährt -> fährst)
                 if key == "pres_3sg" and first.endswith("t") and len(first) >= 3:
                     forms.add(f"{first[:-1]}st")
@@ -433,13 +447,54 @@ class GermanPlugin(LanguagePlugin):
                 forms.update({f"{prefix}ge{stem}t", f"{prefix}ge{stem}et", f"{prefix}ge{stem}en"})
         return forms
 
+    def _german_noun_family_forms(self, entry: EntryItem) -> tuple[set[str], set[str]]:
+        """Collect singular and plural/oblique forms of a German noun for same-lemma grading."""
+        sg_forms: set[str] = set()
+        pl_forms: set[str] = set()
+        morph = entry.morphology or {}
+        lemma = str(morph.get("lemma") or "").strip()
+        if lemma:
+            sg_forms.add(lemma)
+        head_parts = entry.headword.partition("+")[0].strip().split()
+        if len(head_parts) == 2 and head_parts[0].lower() in DE_NOM_ARTICLES:
+            sg_forms.add(head_parts[1])
+        plural_raw = str(morph.get("plural") or "").strip()
+        if plural_raw:
+            pl_tok = plural_raw.split()[-1] if plural_raw.lower().startswith("die ") else plural_raw
+            if all(part.isalpha() for part in pl_tok.split('-')):
+                pl_forms.add(pl_tok)
+        # The optional index can also list an unchanged plural (Laden, WC).
+        # Keep the card's explicit singular/plural contrast for this exercise.
+        distinct_plural = bool(pl_forms) and lemma not in pl_forms
+        from app.core.replacement_de import noun_forms
+        for form, labels in noun_forms(morph).items():
+            if any(lbl.endswith("s") for lbl in labels):
+                sg_forms.add(form)
+            if any(lbl.endswith("p") for lbl in labels) and not (distinct_plural and form == lemma):
+                pl_forms.add(form)
+        return sg_forms, pl_forms
+
+    @staticmethod
+    def _match_noun_form_set(
+        token: str,
+        forms: set[str],
+        allow_ascii: bool,
+    ) -> tuple[bool, str | None]:
+        for form in forms:
+            ok, note = match_german_token(token, form, allow_ascii, case_sensitive=False)
+            if ok:
+                return True, note
+        return False, None
+
     def _grade_noun_phrase_blank(
         self,
         user_raw: str,
         expected_raw: str,
         allow_ascii: bool,
         attempt_number: int,
-        allow_typo: bool = True,
+        gender: str = "",
+        sg_forms: set[str] | None = None,
+        pl_forms: set[str] | None = None,
     ) -> tuple[str, list[str], str | None]:
         """Strict lexical segmentation for German `[article] + [Noun]`."""
         u_clean = strip_edge_punct(user_raw)
@@ -460,12 +515,29 @@ class GermanPlugin(LanguagePlugin):
             return "miss", [], None
 
         e_art, e_noun = e_tokens[0], e_tokens[1]
+        sg_set = sg_forms or set()
+        pl_set = pl_forms or set()
+        all_forms = sg_set | pl_set
+        e_in_sg, _ = self._match_noun_form_set(e_noun, sg_set, allow_ascii)
+        e_in_pl, _ = self._match_noun_form_set(e_noun, pl_set, allow_ascii)
+        exp_is_plural = (e_in_pl and not e_in_sg) or (
+            e_in_pl and e_in_sg and gender in ("der", "das") and e_art.lower() == "die"
+        )
 
         # Case A: User omitted article entirely (e.g. typed "Tisch" instead of "der Tisch")
         if len(u_tokens) == 1:
             matched_ci, notice = match_german_token(u_tokens[0], e_noun, allow_ascii, case_sensitive=False)
             if matched_ci:
                 return "form_slip", ["missing_article"], notice
+            fam_hit, fam_note = self._match_noun_form_set(u_tokens[0], all_forms, allow_ascii)
+            if fam_hit:
+                u_in_sg, _ = self._match_noun_form_set(u_tokens[0], sg_set, allow_ascii)
+                u_in_pl, _ = self._match_noun_form_set(u_tokens[0], pl_set, allow_ascii)
+                if (exp_is_plural and u_in_sg and not u_in_pl) or (not exp_is_plural and u_in_pl and not u_in_sg):
+                    num_tag = "plural_error"
+                else:
+                    num_tag = "case_error"
+                return "form_slip", ["missing_article", num_tag], fam_note
             u_cmp = expand_german_ascii(u_tokens[0].lower()) if allow_ascii else u_tokens[0].lower()
             e_cmp = expand_german_ascii(e_noun.lower()) if allow_ascii else e_noun.lower()
             if len(e_noun) >= 5 and damerau_levenshtein(u_cmp, e_cmp) == 1:
@@ -488,16 +560,39 @@ class GermanPlugin(LanguagePlugin):
         if art_exact and noun_ci and not noun_exact:
             return "form_slip", ["capitalization_error"], notice_ci
 
+        paradigm = {
+            "der": {"der", "den", "dem", "des"},
+            "die": {"die", "der"},
+            "das": {"das", "dem", "des"},
+            "plural": {"die", "den", "der"},
+        }
+        articles = {u_art.lower(), e_art.lower()}
+        case_error = articles <= paradigm.get("plural" if exp_is_plural else gender, set()) or (
+            not gender and u_art.lower() in DE_ARTICLES - DE_NOM_ARTICLES
+            and e_art.lower() in DE_NOM_ARTICLES)
+        art_tag = "case_error" if case_error else "gender_error"
+
         # Article is WRONG (ZERO typo tolerance on articles: den Tisch != der Tisch!)
         if not art_exact and noun_ci:
-            tags: list[str] = []
-            if u_art.lower() in DE_ARTICLES and u_art.lower() not in DE_NOM_ARTICLES and e_art.lower() in DE_NOM_ARTICLES:
-                tags.append("case_error")
-            else:
-                tags.append("gender_error")
+            tags = [art_tag]
             if not noun_exact:
                 tags.append("capitalization_error")
             return "form_slip", tags, notice_ci
+
+        # Same-lemma inflected/number form (e.g. "die Tisch" for "die Tische", "der Mann" for "die Männer")
+        fam_hit, notice_fam = self._match_noun_form_set(u_noun, all_forms, allow_ascii)
+        if fam_hit and not noun_ci:
+            u_in_sg, _ = self._match_noun_form_set(u_noun, sg_set, allow_ascii)
+            u_in_pl, _ = self._match_noun_form_set(u_noun, pl_set, allow_ascii)
+            if (exp_is_plural and u_in_sg and not u_in_pl) or (not exp_is_plural and u_in_pl and not u_in_sg):
+                tags = ["plural_error"]
+            else:
+                tags = ["case_error"]
+            if not art_exact and "plural_error" not in tags and art_tag not in tags:
+                tags.append(art_tag)
+            if e_noun and e_noun[0].isupper() and (not u_noun or not u_noun[0].isupper()):
+                tags.append("capitalization_error")
+            return "form_slip", tags, notice_fam
 
         # Article is exact, check content-stem typo (length >= 5, DL == 1, preserving capitalization check!)
         if art_exact and len(e_noun) >= 5:
@@ -510,7 +605,7 @@ class GermanPlugin(LanguagePlugin):
                 cap_wrong = bool(e_noun and e_noun[0].isupper() and (not u_noun or not u_noun[0].isupper()))
                 if cap_wrong:
                     return "form_slip", ["capitalization_error", "spelling_error"], None
-                if allow_typo and attempt_number == 1 and not _is_missing_umlaut_only(u_noun.lower(), e_noun.lower()):
+                if attempt_number == 1 and not _is_missing_umlaut_only(u_noun.lower(), e_noun.lower()):
                     return "typo", ["typo"], None
                 return "form_slip", ["spelling_error"], None
 
@@ -537,7 +632,16 @@ class GermanPlugin(LanguagePlugin):
 
         # 1. German [Article] + [Noun] phrase (e.g. "der Tisch", "die Straße", "die Tische")
         if len(e_tokens) == 2 and e_tokens[0].lower() in DE_ARTICLES:
-            return self._grade_noun_phrase_blank(u_clean, e_clean, allow_ascii, attempt_number)
+            sg_forms, pl_forms = self._german_noun_family_forms(entry)
+            return self._grade_noun_phrase_blank(
+                u_clean,
+                e_clean,
+                allow_ascii,
+                attempt_number,
+                entry.morphology.get("gender", ""),
+                sg_forms=sg_forms,
+                pl_forms=pl_forms,
+            )
 
         # 2. Multi-word phrase / chunk (e.g. "eine Rolle spielen", "eine Rolle")
         if len(e_tokens) > 1:
@@ -551,7 +655,11 @@ class GermanPlugin(LanguagePlugin):
                 has_miss = False
                 content_matched = 0
                 for tok_idx, (ut, et) in enumerate(zip(u_tokens, e_tokens)):
-                    is_func_tok = et.lower() in DE_ARTICLES or et.lower() in DE_PREPOSITIONS_AND_PREFIXES
+                    is_func_tok = (
+                        et.lower() in DE_ARTICLES
+                        or et.lower() in DE_PREPOSITIONS_AND_PREFIXES
+                        or (entry.morphology.get('verb_class') and et.lower() in DE_PERFECT_AUX_FORMS)
+                    )
                     # Sentence-start non-noun tokens (e.g. "Eine" at position 0) are not German noun capitalization
                     is_noun_cap = bool(et) and et[0].isupper() and not (tok_idx == 0 and is_func_tok)
                     ok, note = match_german_token(ut, et, allow_ascii, case_sensitive=is_noun_cap)
@@ -635,12 +743,7 @@ class GermanPlugin(LanguagePlugin):
             # Distinguish missing separable prefix (e.g. typed "nehmen" for "mitnehmen") from stem error!
             if prefix and morph.get("separable") and e_low.startswith(prefix) and u_low == e_low[len(prefix):]:
                 return "form_slip", ["separable_prefix_error"], None
-            tags: list[str] = []
-            if morph.get("verb_class") in {"strong", "mixed", "irregular"}:
-                tags.append("strong_verb_stem_error")
-            else:
-                tags.append("tense_error")
-            return "form_slip", tags, None
+            return "form_slip", [self._verb_form_error_tag(entry)], None
 
         # Content word typo check: length >= 5, DL == 1, not a function word, umlaut omission, or verb family form
         if len(e_clean) >= 5:
@@ -700,10 +803,35 @@ class GermanPlugin(LanguagePlugin):
 
         diffs = [compute_diff_spans(u, e) for u, e in zip(padded_user, expected)]
 
-        blank_results = [
-            self._grade_single_blank(u, e, entry, allow_ascii, attempt_number)
-            for u, e in zip(padded_user, expected)
-        ]
+        # Grade the same Perfekt pair identically across one or two blanks. Keep
+        # the original slots for feedback and relations. A lone hat/ist is lexical.
+        strong = self.is_strong_verb(entry)
+        morph = entry.morphology
+        slots = expected[0].split() if len(expected) == 1 else expected
+        participle = str(morph.get('partizip_ii') or '').strip().lower()
+        # Regular verbs may supply the participle only in the example itself.
+        if (len(slots) == 2 and strip_edge_punct(slots[0]).lower() in DE_PERFECT_AUX_FORMS
+                and (strong or morph.get('verb_class') == 'regular')
+                and strip_edge_punct(slots[1]).lower() != morph.get('prefix')
+                and (not participle or strip_edge_punct(slots[1]).lower() == participle)):
+            if len(expected) == 1:
+                aux, _, part = padded_user[0].partition(' ')
+            else:
+                aux, part = padded_user
+            content = self._grade_single_blank(part, slots[1], entry, allow_ascii, attempt_number)
+            actual_aux = strip_edge_punct(aux).lower()
+            if actual_aux != strip_edge_punct(slots[0]).lower() and content[0] in ('exact', 'typo'):
+                aux_error = content[0] == 'exact' and actual_aux in DE_PERFECT_AUX_FORMS
+                tag = 'aux_verb_error' if aux_error else 'spelling_error'
+                content = ('form_slip', [tag], content[2])
+            blank_results = [content]
+            graded_slots = [slots[1]]
+        else:
+            graded_slots = expected
+            blank_results = [
+                self._grade_single_blank(u, e, entry, allow_ascii, attempt_number)
+                for u, e in zip(padded_user, expected)
+            ]
         verdicts = [r[0] for r in blank_results]
         all_tags: list[str] = []
         notices: list[str] = []
@@ -753,19 +881,18 @@ class GermanPlugin(LanguagePlugin):
             )
 
         # Multi-blank separable verb / valency frame: distinguish content slots vs function slots regardless of order
-        morph = entry.morphology or {}
         sep_prefix = str(morph.get("prefix") or "").lower().strip()
         content_indices = [
             i
-            for i, exp in enumerate(expected)
+            for i, exp in enumerate(graded_slots)
             if strip_edge_punct(exp).lower() not in DE_PREPOSITIONS_AND_PREFIXES
             and strip_edge_punct(exp).lower() not in DE_ARTICLES
         ]
         if not content_indices:
-            content_indices = list(range(len(expected)))
+            content_indices = list(range(len(graded_slots)))
         has_content_hit = any(verdicts[i] in ("exact", "typo", "form_slip") for i in content_indices)
 
-        if len(expected) > 1:
+        if len(graded_slots) > 1:
             if not has_content_hit:
                 # Only preposition/prefix matched (or wrong preposition typed while verb missed) -> MISS!
                 return GradeResult(
@@ -778,7 +905,7 @@ class GermanPlugin(LanguagePlugin):
                     user_answers=padded_user,
                     diff_spans=[],
                 )
-            for idx, (exp_slot, v_slot) in enumerate(zip(expected, verdicts)):
+            for idx, (exp_slot, v_slot) in enumerate(zip(graded_slots, verdicts)):
                 if idx in content_indices or v_slot == "exact":
                     continue
                 exp_low = strip_edge_punct(exp_slot).lower()
@@ -789,22 +916,21 @@ class GermanPlugin(LanguagePlugin):
                     if "preposition_error" not in all_tags:
                         all_tags.append("preposition_error")
 
-        if ("form_slip" in verdicts and has_content_hit) or (len(expected) > 1 and has_content_hit):
-            trigger_drill = self.supports_form_drill(entry) and any(
-                t in all_tags
-                for t in ("gender_error", "missing_article", "case_error", "plural_error", "strong_verb_stem_error", "tense_error", "aux_verb_error")
-            )
+        if has_content_hit and ("form_slip" in verdicts or len(graded_slots) > 1):
+            verb_form_error = self._verb_form_error_tag(entry) in all_tags
+            trigger_drill = strong and (verb_form_error or "aux_verb_error" in all_tags)
             full_expected = " ... ".join(expected)
-            drill_note = "；形态卡已排入明日。" if trigger_drill else "。"
             detail = f"词义正确，形式应为：{full_expected}。"
             if "gender_error" in all_tags or "missing_article" in all_tags:
                 pl = _normalize_plural_expected(str(morph.get("plural") or ""))
                 pl_note = f"（复数 {pl}）" if pl else ""
-                detail = f"词干正确，应为 {full_expected}{pl_note}{drill_note}"
+                detail = f"词干正确，应为 {full_expected}{pl_note}。"
             elif "separable_prefix_error" in all_tags:
                 detail = f"动词词干正确，可分前缀搭配应为：{full_expected}（{entry.headword}）。"
-            elif "strong_verb_stem_error" in all_tags or "tense_error" in all_tags:
-                detail = f"词族正确（{entry.headword}），本句应为 {full_expected}{drill_note}"
+            elif verb_form_error:
+                detail = f"词族正确（{entry.headword}），本句应为 {full_expected}。"
+            elif "aux_verb_error" in all_tags:
+                detail = f"完成时助动词有误，本句应为 {full_expected}。"
             elif "preposition_error" in all_tags or "case_error" in all_tags:
                 detail = f"词干正确，搭配应为 {full_expected}（{entry.headword}）。"
             elif "capitalization_error" in all_tags:
@@ -845,9 +971,7 @@ class GermanPlugin(LanguagePlugin):
     ) -> GradeResult:
         padded_user = [normalize_spaces(user_answers[i]) if i < len(user_answers) else "" for i in range(len(expected))]
         diffs = [compute_diff_spans(u, e) for u, e in zip(padded_user, expected)]
-        morph = entry.morphology or {}
-        is_noun = bool(morph.get("gender") and (morph.get("lemma") or " " in entry.headword))
-        verb_forms = self._german_verb_family_forms(entry) if not is_noun else set()
+        verb_forms = self._german_verb_family_forms(entry)
 
         tags: list[str] = []
         notices: list[str] = []
@@ -857,102 +981,38 @@ class GermanPlugin(LanguagePlugin):
         for idx, (u, e) in enumerate(zip(padded_user, expected)):
             u_clean = strip_edge_punct(u)
             e_clean = strip_edge_punct(e)
-            if is_noun:
-                # Plural slot (idx == 1) must NEVER forgive missing plural suffix (-e/-n/-s) as typo!
-                verdict, t, note = self._grade_noun_phrase_blank(
-                    u_clean, e_clean, allow_ascii, attempt_number, allow_typo=(idx == 0)
-                )
+            ok, note = match_german_token(u_clean, e_clean, allow_ascii, case_sensitive=False)
+            if ok:
                 if note:
                     notices.append(note)
-                if verdict == "exact":
-                    continue
-                exact_all = False
-                if verdict != "typo":
+                continue
+            exact_all = False
+
+            # Auxiliaries and separable prefixes are lexical components, not free typos.
+            if idx == 2:
+                e_aux, _, e_clean = e_clean.partition(" ")
+                u_aux, _, u_clean = u_clean.partition(" ")
+                if not u_clean or u_aux.lower() != e_aux.lower():
+                    tags.append("aux_verb_error")
                     typo_only = False
-                if idx == 1:
-                    tags.append("plural_error")
-                else:
-                    tags.extend(t or ["gender_error"])
-            else:
-                # Verb 3 principal parts: pres_3sg, praeteritum, "hat/ist + partizip_ii"
-                if idx == 2 and " " in e_clean:
-                    e_aux, e_p2 = e_clean.split(" ", 1)
-                    u_parts = u_clean.split(" ", 1)
-                    if len(u_parts) == 2:
-                        u_aux, u_p2 = u_parts[0], u_parts[1]
-                        ok_p2, note = match_german_token(u_p2, e_p2, allow_ascii, case_sensitive=False)
-                        if note:
-                            notices.append(note)
-                        if u_aux.lower() == e_aux.lower() and ok_p2:
-                            continue
-                        exact_all = False
-                        if u_aux.lower() != e_aux.lower():
-                            tags.append("aux_verb_error")
-                            typo_only = False
-                        else:
-                            u_p2_cmp = expand_german_ascii(u_p2.lower()) if allow_ascii else u_p2.lower()
-                            e_p2_cmp = expand_german_ascii(e_p2.lower()) if allow_ascii else e_p2.lower()
-                            is_morph_err = (
-                                u_p2.lower() in verb_forms
-                                or _is_missing_umlaut_only(u_p2.lower(), e_p2.lower())
-                            )
-                            is_near = damerau_levenshtein(u_p2.lower(), e_p2.lower()) == 1 or (
-                                allow_ascii and damerau_levenshtein(u_p2_cmp, e_p2_cmp) == 1
-                            )
-                            if len(e_p2) >= 5 and attempt_number == 1 and not is_morph_err and is_near:
-                                pass
-                            else:
-                                tags.append("strong_verb_stem_error")
-                                typo_only = False
-                    else:
-                        exact_all = False
-                        typo_only = False
-                        tags.append("aux_verb_error")
-                else:
-                    ok, note = match_german_token(u_clean, e_clean, allow_ascii, case_sensitive=False)
-                    if note:
-                        notices.append(note)
-                    if ok:
-                        continue
-                    exact_all = False
-                    # Separable form (e.g. "nimmt auf", "fängt an"): zero typo tolerance on prefix!
-                    if " " in e_clean:
-                        e_verb, e_pref = e_clean.rsplit(" ", 1)
-                        u_parts = u_clean.rsplit(" ", 1)
-                        if len(u_parts) == 2:
-                            u_verb, u_pref = u_parts[0], u_parts[1]
-                            if u_pref.lower() != e_pref.lower():
-                                typo_only = False
-                                tags.append("separable_prefix_error")
-                                continue
-                            u_v_cmp = expand_german_ascii(u_verb.lower()) if allow_ascii else u_verb.lower()
-                            e_v_cmp = expand_german_ascii(e_verb.lower()) if allow_ascii else e_verb.lower()
-                            is_morph_err = (
-                                u_verb.lower() in verb_forms
-                                or _is_missing_umlaut_only(u_verb.lower(), e_verb.lower())
-                            )
-                            is_near = damerau_levenshtein(u_verb.lower(), e_verb.lower()) == 1 or (
-                                allow_ascii and damerau_levenshtein(u_v_cmp, e_v_cmp) == 1
-                            )
-                            if len(e_verb) >= 5 and attempt_number == 1 and not is_morph_err and is_near:
-                                continue
-                        typo_only = False
-                        tags.append("strong_verb_stem_error")
-                    else:
-                        u_cmp = expand_german_ascii(u_clean.lower()) if allow_ascii else u_clean.lower()
-                        e_cmp = expand_german_ascii(e_clean.lower()) if allow_ascii else e_clean.lower()
-                        is_morph_err = (
-                            u_clean.lower() in verb_forms
-                            or _is_missing_umlaut_only(u_clean.lower(), e_clean.lower())
-                        )
-                        is_near = damerau_levenshtein(u_clean.lower(), e_clean.lower()) == 1 or (
-                            allow_ascii and damerau_levenshtein(u_cmp, e_cmp) == 1
-                        )
-                        if len(e_clean) >= 5 and attempt_number == 1 and not is_morph_err and is_near:
-                            pass
-                        else:
-                            typo_only = False
-                            tags.append("strong_verb_stem_error")
+                    continue
+            elif " " in e_clean:
+                e_clean, _, e_prefix = e_clean.rpartition(" ")
+                u_clean, _, u_prefix = u_clean.rpartition(" ")
+                if not u_clean or u_prefix.lower() != e_prefix.lower():
+                    tags.append("separable_prefix_error" if u_clean else self._verb_form_error_tag(entry))
+                    typo_only = False
+                    continue
+
+            u_low, e_low = u_clean.lower(), e_clean.lower()
+            u_cmp = expand_german_ascii(u_low) if allow_ascii else u_low
+            e_cmp = expand_german_ascii(e_low) if allow_ascii else e_low
+            is_morph_err = u_low in verb_forms or _is_missing_umlaut_only(u_low, e_low)
+            is_near = (damerau_levenshtein(u_low, e_low) == 1 or
+                       (allow_ascii and damerau_levenshtein(u_cmp, e_cmp) == 1))
+            if not (len(e_clean) >= 5 and attempt_number == 1 and not is_morph_err and is_near):
+                typo_only = False
+                tags.append(self._verb_form_error_tag(entry))
 
         ascii_notice = "；".join(dict.fromkeys(notices)) if notices else None
         unique_tags = list(dict.fromkeys(tags))
@@ -997,19 +1057,50 @@ class GermanPlugin(LanguagePlugin):
             ascii_notice=ascii_notice,
         )
 
+    def audio_profile(self) -> dict[str, Any]:
+        return {
+            "kokoro_voice": "martin",
+            "wikimedia_lang": "De",
+        }
+
     def prompt_profile(self) -> dict[str, str]:
         return {
             "lang_focus": "德语（语种固定填 de）",
             "rules": (
                 "1. 德语名词词目必须带第一格定冠词（如 der Mann / die Straße / das Ergebnis），并填写「名词复数: die ...」（仅用单数的名词可留空）。\n"
-                "2. 德语名词例句优先使用第一格（Nominativ），用状语前置倒装避免冠词在句首大写。\n"
+                "2. 德语名词例句优先使用第一格（Nominativ），用状语前置倒装避免冠词在句首大写（如 An der Ecke wartet ___ auf den Bus.）。\n"
                 "3. 德语动词词目写不定式原型；强变化/混合/不规则动词必须写「动词变化: strong | 三单 | 过去时 | hat/ist 过去分词」，可分动词加写「可分前缀: ...」，规则弱变化只需写「动词变化: regular」。\n"
                 "4. 可分动词或配价双空例句用两个 ___ 挖空，答案用 ;; 分隔（如 nimmt ;; mit）。\n"
                 "5. 若与英语存在明确同源关系（如 street ↔ Straße），可写在「同源词」或「词源」作为辅助记忆锚点，但词条本身严格保持德语；中文释义与近义词辨析中绝不泄露德语答案或冠词性别。\n"
             ),
             "examples": (
-                "===\n语种: de\n词目: <德语词目>\n释义: <一个义项>\n"
-                "例句: <场景一 ___> | <答案> | <译文> | | 0\n"
-                "例句: <场景二 ___> | <答案> | <译文> | | 0\n==="
+                "===\n"
+                "语种: de\n"
+                "词目: der Mann\n"
+                "词性: Nomen\n"
+                "级别: A1\n"
+                "音标: /deːɐ̯ man/\n"
+                "释义: 男人；成年男性\n"
+                "外文释义: eine erwachsene männliche Person\n"
+                "词源: 古日耳曼词根，与英语 man 同源\n"
+                "同源词: en: man\n"
+                "名词复数: die Männer\n"
+                "例句: An der Ecke wartet ___ auf den Bus. | der Mann | 街角那位男士正在等公交车。 | 第一格 | 0\n"
+                "近义词: der Herr => der Herr 偏礼貌尊称「先生」；目标词是中性泛指「男人、成年男性」。\n"
+                "例句: Im Konzertsaal spricht ___ sehr ruhig. | der Mann | 音乐厅里那位男士说话很平静。 | 第一格 | 0\n"
+                "===\n"
+                "语种: de\n"
+                "词目: abfahren\n"
+                "词性: Verb\n"
+                "级别: A1\n"
+                "音标: /ˈapˌfaːʁən/\n"
+                "释义: （车船）出发；启程\n"
+                "外文释义: mit einem Fahrzeug einen Ort verlassen\n"
+                "词源: 可分前缀 ab-（离开）+ 强变化词根 fahren（a → ä → u → a）\n"
+                "动词变化: strong | fährt ab | fuhr ab | ist abgefahren\n"
+                "可分前缀: ab\n"
+                "例句: Wann will der Nachtzug nach München ___? | abfahren | 去慕尼黑的夜班火车什么时候发车？ | 不定式原型 | 0\n"
+                "例句: Der Zug ___ pünktlich um acht Uhr ___. | fährt ;; ab | 火车八点整准时发车。 | 现在时三单·可分双空 | 1\n"
+                "==="
             ),
         }

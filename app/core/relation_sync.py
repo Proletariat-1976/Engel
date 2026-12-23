@@ -114,10 +114,10 @@ def invalidate_context(db, c, context_id):
     db.relations.mark_context_changed(context_fingerprint(row['sentence'],row['target_form'],usage),conn=c)
 
 
-def _editable(c,eid):
+def _editable(c,eid,source='custom'):
     row = c.execute('''SELECT s.sense_uid, EXISTS(SELECT 1 FROM study_turns t JOIN cards k USING(card_id)
         WHERE k.entry_id=s.entry_id AND k.entry_source=s.entry_source) AS active FROM sense_index s
-        WHERE s.entry_source='custom' AND s.entry_id=?''',(eid,)).fetchone()
+        WHERE s.entry_source=? AND s.entry_id=?''',(source,eid)).fetchone()
     if not row:
         raise ValueError('词条不存在或为不可修改的内置词条')
     if row['active']:
@@ -135,6 +135,9 @@ def revise_entry(db,eid,patch):
         updated = type(entry).model_validate({**entry.model_dump(),**patch},strict=True)
         if not usages.bridge_gloss(updated):
             raise ValueError('桥接释义不能为空')
+        if not updated.gloss_zh.strip() and c.execute('''SELECT 1 FROM book_entries m JOIN books b ON b.id=m.book_id
+                WHERE m.entry_source='custom' AND m.entry_id=? AND b.study_mode='recognition' ''', (eid,)).fetchone():
+            raise ValueError('认读册中的词条必须保留中文释义')
         usages.validate(updated.model_dump())
         for key,value in patch.items():
             if key in ('morphology','cognates'):
@@ -146,18 +149,24 @@ def revise_entry(db,eid,patch):
 
 
 def revise_context(db,context_id,patch):
-    allowed = {'sentence','target_form','blank_answers','translation_zh','translation_en','collocation_hint','tense_hint','subgroup_id'}
+    allowed = {'sentence','target_form','blank_answers','translation_zh','translation_en','collocation_hint','tense_hint','usage_id','subgroup_id'}
     if not patch or patch.keys()-allowed:
         raise ValueError('不允许修改例句身份或未支持的字段')
     with db.study_transaction() as c:
         row = c.execute('''SELECT x.*,n.payload FROM custom_contexts x LEFT JOIN context_meta n ON n.context_id=x.id
-            WHERE x.id=? AND x.entry_source='custom' AND coalesce(json_extract(n.payload,'$._retired'),0)=0''',
+            WHERE x.id=? AND coalesce(json_extract(n.payload,'$._retired'),0)=0''',
             (context_id,)).fetchone()
         if not row:
             raise ValueError('例句不存在或为不可修改的内置例句')
-        uid = _editable(c,row['entry_id'])
-        old = db._row_to_context(row,'custom')
+        src, eid = row['entry_source'], row['entry_id']
+        uid = _editable(c,eid,src)
+        old = db._row_to_context(row,src)
         notes = json.loads(row['payload'] or '{}')
+        scope = c.execute('SELECT book_id FROM book_contexts WHERE context_id=?', (context_id,)).fetchone()
+        if not scope and notes.get('owner_book'):
+            raise ValueError('历史例句只供查阅，不能编辑')
+        book = scope[0] if scope else None
+        recognition = bool(book and db.book_mode(c, book) == 'recognition')
         old.usage_id = notes.get('usage_id','')
         old.subgroup_id = notes.get('subgroup_id','')
         old.translation_en = notes.get('translation_en','')
@@ -165,14 +174,21 @@ def revise_context(db,context_id,patch):
         if 'target_form' in patch and 'blank_answers' not in patch and len(old.blank_answers)==1:
             data['blank_answers'] = [patch['target_form']]
         type(old).model_validate(data,strict=True)
-        ctx = db._normalize_context_item('custom',row['entry_id'],data)
-        if ctx.target_form != ' ... '.join(ctx.blank_answers) and {'target_form','blank_answers'} & patch.keys():
-            raise ValueError('题槽答案与目标词形不一致')
-        entry = db.get_entry('custom',row['entry_id'])
-        entry.contexts = [ctx if x.id==context_id else x for x in entry.contexts]
-        usages.validate(entry.model_dump())
+        if recognition:
+            for key in ('valid_synonyms','synonym_notes'):
+                data.pop(key, None)
+            if set(patch) - {'sentence','translation_zh','translation_en','collocation_hint'}:
+                raise ValueError('认读例句不能设置挖空、时态或用法绑定')
+        ctx = db._normalize_context_item(src,eid,data,recognition=recognition,default_id=context_id)
+        db._validate_context_scope(c, ctx, book, recognition, exclude=context_id)
+        entry = db.get_entry(src,eid)
+        if not recognition:
+            contexts = [x.model_dump() for x in entry.contexts if x.blank_answers and x.id != context_id]
+            usages.validate({**entry.model_dump(exclude={'contexts'}), 'contexts': [*contexts, ctx.model_dump()]})
         db.relations.attach(c)
-        changed = any(getattr(ctx,k) != getattr(old,k) for k in ('sentence','target_form','blank_answers','subgroup_id'))
+        changed = any(getattr(ctx,k) != getattr(old,k) for k in ('sentence','target_form','blank_answers','usage_id','subgroup_id'))
+        preserve = (changed or ctx.tense_hint != old.tense_hint) and c.execute(
+            'SELECT 1 FROM review_logs WHERE context_id=? LIMIT 1', (context_id,)).fetchone()
         if changed:
             invalidate_context(db,c,context_id)
             ctx.valid_synonyms, ctx.synonym_notes = [], {}
@@ -181,10 +197,20 @@ def revise_context(db,context_id,patch):
         for key in patch:
             notes.pop(key,None)
         notes['_user_edited'] = True
+        if ctx.usage_id:
+            notes['usage_id'] = ctx.usage_id
         if ctx.subgroup_id:
             notes['subgroup_id'] = ctx.subgroup_id
         if ctx.translation_en:
             notes['translation_en'] = ctx.translation_en
+        if preserve:
+            c.execute('''INSERT INTO context_meta VALUES(?,?) ON CONFLICT(context_id) DO UPDATE SET
+                payload=json_patch(context_meta.payload,excluded.payload)''', (context_id, _json({'_retired': 1})))
+            data = ctx.model_dump(exclude={'id','valid_synonyms','synonym_notes'} if recognition else {'id'})
+            saved = db.add_extra_context(src,eid,data,book_id=book,connection=c)
+            c.execute('INSERT OR REPLACE INTO context_meta VALUES(?,?)',(saved.id,_json(notes)))
+            db.relations.refresh(c,[uid])
+            return saved
         c.execute('''UPDATE custom_contexts SET sentence=?,target_form=?,blank_answers_json=?,translation_zh=?,
             collocation_hint=?,tense_hint=?,valid_synonyms_json=?,synonym_notes_json=? WHERE id=?''',
             (ctx.sentence,ctx.target_form,_json(ctx.blank_answers),ctx.translation_zh,ctx.collocation_hint,

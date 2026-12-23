@@ -675,6 +675,26 @@ class DatabaseManager(BookStore):
             return custom
         return None
 
+    def resolve_root_entry(self, entry: EntryItem) -> EntryItem | None:
+        """Resolve a study root, not merely a retained dictionary identity."""
+        root = self.find_root_entry(entry.lang, entry.root_entry_id)
+        if entry.lang != 'de':
+            return root
+
+        def distinct(item):
+            return item is not None and (item.entry_source, item.id) != (entry.entry_source, entry.id)
+
+        if not distinct(root):
+            ref = entry.extra_fields.get('root_sense_uid')
+            if not isinstance(ref, str) or not ref:
+                return None
+            root = self.find_by_sense_uid(entry.lang, ref)
+            if not distinct(root):
+                return None
+        # Disabling or removing a book preserves its senses and scheduling records.
+        card = self.get_card_by_entry(root.entry_source, root.id, 'concept_recall')
+        return root if card and self.in_scope(card.card_id) else None
+
     def count_entries_by_lang(self, lang: str) -> int:
         total = 0
         if self.seed_db_path.exists():
@@ -732,6 +752,9 @@ class DatabaseManager(BookStore):
         search: str | None = None,
         include_suspended: bool = True,
     ) -> list[dict[str, Any]]:
+        if search and search.strip():
+            rows, _ = self.library_page(lang, search, include_suspended, limit=-1)
+            return [{'entry': row['entry'], 'cards': row['cards']} for row in rows]
         seed_rows: list[sqlite3.Row] = []
         seed_ctx_by_entry: dict[str, list[ContextItem]] = {}
         if self.seed_db_path.exists():
@@ -812,15 +835,10 @@ class DatabaseManager(BookStore):
             rec = self._row_to_card(cr)
             cards_by_key.setdefault((rec.entry_source, rec.entry_id), []).append(rec)
 
-        kw = (search or "").strip().lower()
         results: list[dict[str, Any]] = []
         from app.core.catalog import enrich
         for ent in entries:
             enrich(None, ent, indexes.get((ent.entry_source, ent.id), {}), notes)
-            if kw:
-                hay = f"{ent.headword} {ent.gloss_zh} {ent.gloss_l2} {ent.sense_key}".lower()
-                if kw not in hay:
-                    continue
             entry_cards = cards_by_key.get((ent.entry_source, ent.id), [])
             if not include_suspended and entry_cards and all(
                 c.lifecycle_state == "suspended" for c in entry_cards
@@ -871,6 +889,9 @@ class DatabaseManager(BookStore):
             blank_answers = [target_form]
         if sentence.count('___') != len(blank_answers):
             raise ValueError('例句中 ___ 的数量必须与答案数量一致')
+        valid_targets = {' ... '.join(blank_answers), ' '.join(blank_answers)}  # Legacy joined surfaces also remain valid.
+        if target_form not in valid_targets or any('___' in answer for answer in blank_answers):
+            raise ValueError('题槽答案与目标词形不一致')
         raw_syns = ctx.get("valid_synonyms")
         if isinstance(raw_syns, list):
             valid_synonyms = [str(x).strip() for x in raw_syns if str(x).strip()]
@@ -917,18 +938,17 @@ class DatabaseManager(BookStore):
         payload: dict[str, Any],
         skip_stage0: bool = False,
         *, book_id: str | None = None, connection: sqlite3.Connection | None = None,
-        from_pack: bool = False,
         allow_pending: bool = False,
     ) -> tuple[EntryItem, CardRecord | None]:
         with (nullcontext(connection) if connection is not None else self._connect_user(write=True)) as conn:
             lang = str(payload.get('lang') or '').strip()
-            target = book_id if from_pack else self.target_book(conn, lang, book_id)
-            entry, card = self._create_book_entry(conn, target, payload, skip_stage0, from_pack, allow_pending)
+            target = self.target_book(conn, lang, book_id)
+            entry, card = self._create_book_entry(conn, target, payload, skip_stage0, allow_pending)
             if connection is None:
                 self.relations.refresh(conn, [entry.sense_uid])
             return entry, card
 
-    def _create_book_entry(self, connection, target, payload, skip_stage0, from_pack, allow_pending):
+    def _create_book_entry(self, connection, target, payload, skip_stage0, allow_pending):
         recognition = self.book_mode(connection, target) == 'recognition'
         now = utc_now_iso()
         entry_id = str(payload.get("id") or f"custom_{uuid.uuid4().hex[:12]}")
@@ -1063,7 +1083,7 @@ class DatabaseManager(BookStore):
             if 'holdout' in payload:
                 from app.core import holdouts
                 holdouts.install(uconn, target, validated_entry.sense_uid, payload['holdout'])
-            if not from_pack and (recognition or target != f'personal_{lang}'):
+            if recognition or target != f'personal_{lang}':
                 uconn.executemany("INSERT INTO book_contexts VALUES(?,?,'custom',?)",
                                   ((c.id, target, entry_id) for c in validated_contexts if c.sentence != '___'))
             card = self.ensure_book_card(uconn, target, 'custom', entry_id, lang, playable=bridge, skip_stage0=skip_stage0)
@@ -1082,9 +1102,6 @@ class DatabaseManager(BookStore):
     def delete_custom_entry(self, entry_id: str) -> bool:
         with self._connect_user(write=True) as uconn:
             identity = uconn.execute("SELECT sense_uid FROM sense_index WHERE entry_source='custom' AND entry_id=?",(entry_id,)).fetchone()
-            if uconn.execute("""SELECT 1 FROM book_entries m JOIN books b ON b.id=m.book_id
-                    WHERE m.entry_source='custom' AND m.entry_id=? AND b.kind='sample'""", (entry_id,)).fetchone():
-                raise ValueError('试用词书的词条请封存，或暂停整本词书')
             cur = uconn.execute("DELETE FROM custom_entries WHERE id = ?", (entry_id,))
             if cur.rowcount == 0:
                 return False
@@ -1114,6 +1131,8 @@ class DatabaseManager(BookStore):
             ]
             if card_ids:
                 ph = ",".join("?" for _ in card_ids)
+                uconn.execute(f'''DELETE FROM context_meta WHERE json_type(payload,'$._archived_holdout')='object'
+                    AND context_id IN (SELECT context_id FROM review_logs WHERE card_id IN ({ph}))''', card_ids)
                 uconn.execute(f"DELETE FROM review_logs WHERE card_id IN ({ph})", card_ids)
             uconn.execute(
                 "DELETE FROM cards WHERE entry_source = 'custom' AND entry_id = ?",
@@ -1144,6 +1163,8 @@ class DatabaseManager(BookStore):
                                 (entry_source, entry_id)).fetchone()
             if not recognition:
                 usages.for_context(json.loads(row[0]) if row else {}, c_item)
+            if connection is None:
+                self._validate_context_scope(uconn, c_item, book_id, recognition)
             uconn.execute(
                 """
                 INSERT INTO custom_contexts (
@@ -1179,6 +1200,33 @@ class DatabaseManager(BookStore):
                 if uid:
                     self.relations.refresh(uconn,[uid[0]])
         return c_item
+
+    def _validate_context_scope(self, conn, ctx, book_id, recognition, *, exclude=None):
+        from app.core.catalog import _attach, _context_key
+
+        _attach(self, conn)
+        source, eid = ctx.entry_source, ctx.entry_id
+        if not book_id and not conn.execute('''SELECT 1 FROM book_entries m JOIN books b ON b.id=m.book_id
+                WHERE m.entry_source=? AND m.entry_id=? AND b.study_mode='recall' ''', (source, eid)).fetchone():
+            if conn.execute('''SELECT 1 FROM book_entries m JOIN books b ON b.id=m.book_id
+                    WHERE m.entry_source=? AND m.entry_id=? AND b.study_mode='recognition' ''', (source, eid)).fetchone():
+                raise ValueError('此词条只在认读册，请指定认读册并填写完整例句和中译')
+        rows = list(conn.execute('''SELECT x.*,coalesce(b.book_id,json_extract(n.payload,'$.owner_book')) AS owner
+            FROM custom_contexts x LEFT JOIN book_contexts b ON b.context_id=x.id
+            LEFT JOIN context_meta n ON n.context_id=x.id LEFT JOIN books k ON k.id=b.book_id
+            WHERE x.entry_source=? AND x.entry_id=? AND coalesce(json_extract(n.payload,'$._retired'),0)=0
+            AND (b.book_id IS NOT NULL OR json_extract(n.payload,'$.owner_book') IS NULL)
+            AND (CASE WHEN ? THEN b.book_id=? ELSE
+                coalesce(k.study_mode,'recall')='recall' AND (? IS NULL OR b.book_id IS NULL OR b.book_id=?) END)''',
+            (source, eid, recognition, book_id, book_id, book_id)))
+        if not recognition and source == 'seed':
+            rows.extend(conn.execute('SELECT * FROM lex.contexts WHERE entry_id=?', (eid,)))
+        existing = [self._row_to_context(row, source) for row in rows if row['id'] != exclude]
+        key = (lambda c: ' '.join(c.sentence.casefold().split())) if recognition else _context_key
+        if any(key(other) == key(ctx) for other in existing):
+            raise ValueError('例句与当前范围中的现有例句重复')
+        if recognition and len(existing) >= 2:
+            raise ValueError('每册每义项最多保留两条认读例句')
 
     def context_exists(self, context_id: str) -> bool:
         if not context_id:
@@ -1566,19 +1614,21 @@ class DatabaseManager(BookStore):
         return AppSettings(**defaults)
 
     def save_settings(self, settings: AppSettings) -> AppSettings:
-        data = settings.model_dump()
-        with self._connect_user(write=True) as uconn:
-            for k, v in data.items():
-                uconn.execute(
-                    "INSERT OR REPLACE INTO settings(key, value_json) VALUES(?, ?)",
-                    (k, json.dumps(v, ensure_ascii=False)),
-                )
+        self.save_setting_values(settings.model_dump())
         return settings
+
+    def save_setting_values(self, values: dict[str, Any]) -> None:
+        with self._connect_user(write=True) as uconn:
+            uconn.executemany(
+                "INSERT OR REPLACE INTO settings(key, value_json) VALUES(?, ?)",
+                ((key, json.dumps(value, ensure_ascii=False)) for key, value in values.items()),
+            )
 
     def export_user_backup(self) -> dict[str, Any]:
         """Export full user data as JSON while stripping secrets (API keys)."""
         settings = self.get_settings().model_dump()
         settings["ai_api_key"] = ""
+        settings['proxy_url'] = ''
         from app.core.migrations import SCHEMA_VERSION
         with self._connect_user(write=False) as uconn:
             uconn.execute('BEGIN')

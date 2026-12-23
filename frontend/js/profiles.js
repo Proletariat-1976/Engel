@@ -18,7 +18,7 @@ export async function bindProfiles(root) {
         <button id="profile-create" class="btn btn-sm">新建空白档案</button></div>
       <div class="profile-line"><input type="file" id="profile-file" aria-label="选择档案备份" accept=".vprofile">
         <button id="profile-restore" class="btn btn-sm">恢复为新档案</button></div>
-      <div class="book-note">选择自己保存的 .vprofile 文件并填写新名字。恢复不会覆盖现有档案。备份未加密，含个人作答和词典，不含外部程序配置和音频缓存。请妥善保管，不要当作词书分享。</div>
+      <div class="book-note">选择自己保存的 .vprofile 文件并填写新名字。恢复不会覆盖现有档案。备份未加密，含个人作答和词典，不含代理地址、语音模型和音频缓存。请妥善保管，不要当作词书分享。</div>
     </details><div role="status" class="book-note" id="profile-result"></div>`;
   const q = s => root.querySelector(s);
   const list = q('#profile-list'), status = q('#profile-result');

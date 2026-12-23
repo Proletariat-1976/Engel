@@ -50,7 +50,8 @@ def advance(before, event, rating):
         state['stage'] = 1
     elif not _can_progress(event):
         state['stage'] = min(stage, 2)
-    elif rating == 1 or (stage >= 2 and 'zh' in event['aids']) or (stage == 3 and rating <= 2):
+    elif (rating == 1 or (stage >= 2 and not {'zh', 'bridge'}.isdisjoint(event['aids']))
+          or (stage == 3 and rating <= 2)):
         state['stage'] = max(1, stage - 1)
     elif stage == 1:
         if independent and cross_day:

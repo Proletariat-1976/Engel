@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from app.core.database import utc_now_iso, local_day_start_utc_iso
 from app.core.scheduler import format_interval_human, parse_utc
 from app.core import holdouts
+from app.core.usages import bridge_gloss
 
 
 @dataclass
@@ -90,6 +91,20 @@ def annotate(cue, turn):
     cue.update({k:turn[k] for k in ('question_id','submission_id','attempt_number','aids')})
 
 
+def turn_source_available(db, row, *, conn):
+    if not row['in_scope']:
+        return False
+    cid = json.loads(row['turn']).get('context_id')
+    if not cid or row['card_type'] == 'recognition':
+        return True
+    if cid.startswith(holdouts.PREFIX):
+        card = db._row_to_card(row)
+        return holdouts.available(conn, card.entry_source, card.entry_id, cid)
+    if cid.startswith('bare:'):
+        return True  # Virtual fallback has no owning book.
+    return db.study_context_available(conn, row['entry_source'], row['entry_id'], cid)
+
+
 class Training:
     """SessionManager's persistence boundary. A turn is not a review until committed."""
     _saved_runtime = None
@@ -100,6 +115,7 @@ class Training:
         if raw != self._saved_runtime:
             data = json.loads(raw)
             self._stage0_draining = data.get('draining', {})
+            self._stage0_order = data.get('first_test_order', {})
             self._retest_queue = [PendingRetest(**{**item,'aids':tuple(item['aids'])}) for item in data.get('retests', [])]
             self._saved_runtime = raw
 
@@ -110,7 +126,10 @@ class Training:
                 with self.db.study_transaction() as conn:
                     self._load_runtime(conn)
                     yield conn
-                    data = encode(dict(draining=self._stage0_draining, retests=[asdict(r) for r in self._retest_queue]))
+                    state = dict(draining=self._stage0_draining, retests=[asdict(r) for r in self._retest_queue])
+                    if self._stage0_order:
+                        state['first_test_order'] = self._stage0_order
+                    data = encode(state)
                     if data != self._saved_runtime:
                         conn.execute('INSERT OR REPLACE INTO study_runtime VALUES(1,?)', (data,))
                 self._saved_runtime = data
@@ -160,8 +179,11 @@ class Training:
                 turn['stage'] = restored['stage']
                 save_turn(conn,turn)
                 result['cue'] = cue = restored
-                if 'zh' in turn['aids'] and cue['gloss_l2']:
+                if 'zh' in turn['aids'] and cue['gloss_l2'] and cue['bridge_lang'] == 'zh':
                     cue['assisted_zh'] = self._hint_entry(card, cue['context_id']).gloss_zh
+                if (cue['gloss_l2'] and cue['bridge_lang'] == 'en'
+                        and turn.get('bridge_question_id') == turn['question_id']):
+                    cue['assisted_bridge'] = bridge_gloss(self._hint_entry(card, cue['context_id']))
                 cue['resumed'] = True
             else:
                 turn = new_turn(cid, cue['context_id'], cue['mode'], cue['is_retest'])
@@ -189,20 +211,31 @@ class Training:
             record(conn,self.db.get_card(turn['card_id']),'aid',turn['question_id'],aid=aid,started=turn['started'])
 
     def request_hint(self, card_id, context_id, mode, next_hint_level, is_retest=False,
-                     retest_reason=None, chinese=False, question_id=None):
+                     retest_reason=None, chinese=False, question_id=None, bridge=False):
         with self._command() as conn:
             turn = load_turn(conn,card_id,question_id)
+            if bridge and (not question_id or not turn or turn.get('stage') not in (2, 3)
+                           or not self.db.in_scope(card_id)):
+                raise ValueError('桥接辅助需要有效题次')
             if turn:
                 context_id, mode = turn['context_id'],turn['mode']
                 is_retest = turn['is_retest']
                 next_hint_level = max(turn['hint_level'],next_hint_level)
             elif (context_id or '').startswith(holdouts.PREFIX):
                 raise ValueError('留出题需要有效题次')
-            result = self._hint(card_id,context_id,mode,next_hint_level,is_retest,retest_reason,chinese)
+            result = self._hint(card_id,context_id,mode,next_hint_level,is_retest,retest_reason,
+                                chinese=chinese,bridge=bridge)
             if not turn:
                 turn = new_turn(card_id,context_id,mode,is_retest)
                 save_turn(conn,turn)
-            if chinese:
+            if 'gloss_en' in result:
+                # A replaced question retains the aid for scoring but must not reveal a new reading.
+                turn['bridge_question_id'] = question_id
+                if 'bridge' in turn['aids']:
+                    save_turn(conn, turn)
+                else:
+                    self._add_aid(conn, turn, 'bridge')
+            elif chinese or bridge:
                 self._add_aid(conn,turn,'zh')
             else:
                 cue = result['cue']
@@ -310,6 +343,8 @@ class Training:
                     options['ttfk_ms'] = None
             if not turn:
                 turn = new_turn(card_id,context_id,mode,options.get('is_retest',False))
+            # The bridge is fetched and recorded atomically, not reported by the client.
+            options['used_bridge'] = 'bridge' in turn['aids']
             for name,aid in [('used_audio','audio'),('used_chinese','zh'),('pasted','paste'),('used_text','text')]:
                 if options.get(name):
                     self._add_aid(conn,turn,aid)

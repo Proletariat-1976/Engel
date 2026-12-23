@@ -156,15 +156,22 @@ def test_suspend_restart_override_familiarity_and_null_context_safety(tmp_path: 
     assert ent is not None
     assert len(ent.contexts) == 2
 
-    # Suspend + unsuspend keeps unreviewed form_drill as 'active' (not 'new')
+    # Noun article slips stay on concept card and do not create form_drill.
     tisch = next(c for c in db.list_cards(langs=["de"]) if c.entry_id == "de_fixture_a")
     tisch.lifecycle_state = "active"
     db.update_card(tisch)
     sm.submit_answer(tisch.card_id, "de_fixture_a_c1", "cloze", ["die Tisch"])
-    drill = db.get_card_by_entry("seed", "de_fixture_a", "form_drill")
+    assert db.get_card_by_entry("seed", "de_fixture_a", "form_drill") is None
+
+    # Suspend + unsuspend keeps unreviewed strong-verb form_drill as 'active' (not 'new')
+    nehmen = next(c for c in db.list_cards(langs=["de"]) if c.entry_id == "de_fixture_c")
+    nehmen.lifecycle_state = "active"
+    db.update_card(nehmen)
+    sm.submit_answer(nehmen.card_id, "de_fixture_c_c1", "cloze", ["nehmt"])
+    drill = db.get_card_by_entry("seed", "de_fixture_c", "form_drill")
     assert drill is not None and drill.lifecycle_state == "active" and drill.reps == 0
-    sm.set_card_suspended(tisch.card_id, True)
-    sm.set_card_suspended(tisch.card_id, False)
+    sm.set_card_suspended(nehmen.card_id, True)
+    sm.set_card_suspended(nehmen.card_id, False)
     drill_after = db.get_card(drill.card_id)
     assert drill_after is not None and drill_after.lifecycle_state == "active"
 

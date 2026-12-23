@@ -64,13 +64,23 @@ def validate(data: dict):
 def install(conn, book_id, uid, data):
     # Private per-membership metadata, outside the fields hydrated by catalog.enrich.
     # Existing profile backups already include this payload and the shown events.
-    validate(data)
     payload = json.loads(conn.execute('SELECT payload FROM sense_index WHERE sense_uid=?', (uid,)).fetchone()[0])
-    usages.for_context(payload, data)
+    if data is not None:
+        validate(data)
+        usages.for_context(payload, data)
     saved = payload.setdefault('_holdouts', {})
     if saved.get(book_id) == data:
         return False
-    saved[book_id] = data
+    if previous := saved.get(book_id):
+        cid = _id(book_id, previous)
+        if conn.execute('SELECT 1 FROM review_logs WHERE context_id=? LIMIT 1', (cid,)).fetchone():
+            # Keep archived data by historical ID, never as an exportable test.
+            conn.execute('INSERT OR IGNORE INTO context_meta VALUES(?,?)',
+                         (cid, json.dumps({'_archived_holdout': previous}, ensure_ascii=False)))
+    if data is None:
+        saved.pop(book_id, None)
+    else:
+        saved[book_id] = data
     conn.execute('UPDATE sense_index SET payload=? WHERE sense_uid=?',
                  (json.dumps(payload, ensure_ascii=False), uid))
     return True
@@ -94,6 +104,17 @@ def mastered_due(card, now):
     return bool(last and due and due <= now and due - last >= timedelta(days=MASTERY_DAYS))
 
 
+def _id(book, data):
+    return PREFIX + hashlib.sha256(json.dumps([book, data], sort_keys=True).encode()).hexdigest()
+
+
+def available(conn, source, entry_id, cid):
+    rows = conn.execute(f'''SELECT m.book_id,s.payload FROM sense_index s
+        JOIN book_entries m USING(entry_source,entry_id) JOIN books b ON b.id=m.book_id
+        WHERE s.entry_source=? AND s.entry_id=? AND {ENABLED} AND b.study_mode='recall' ''', (source, entry_id))
+    return any(cid == _id(book, data) for book, raw in rows if (data := json.loads(raw).get('_holdouts', {}).get(book)))
+
+
 def lookup(db, card, entry, *, resume_id=None):
     """Select only from enabled book memberships. A shown item can only resume its turn."""
     if entry is None:
@@ -108,12 +129,12 @@ def lookup(db, card, entry, *, resume_id=None):
             return None
         rows = conn.execute(f'''SELECT m.book_id, s.payload FROM sense_index s
             JOIN book_entries m USING(entry_source,entry_id) JOIN books b ON b.id=m.book_id
-            WHERE s.sense_uid=? AND {ENABLED} ORDER BY m.rowid''', (entry.sense_uid,))
+            WHERE s.sense_uid=? AND {ENABLED} AND b.study_mode='recall' ORDER BY m.rowid''', (entry.sense_uid,))
         for book, raw in rows:
             data = json.loads(raw).get('_holdouts', {}).get(book)
             if not data:
                 continue
-            cid = PREFIX + hashlib.sha256(json.dumps([book, data], sort_keys=True).encode()).hexdigest()
+            cid = _id(book, data)
             if resume_id and cid != resume_id:
                 continue
             # Old versions, disabled books and personal additions can also have

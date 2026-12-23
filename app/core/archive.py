@@ -20,6 +20,7 @@ LIMIT = 512 << 20
 MAX_EXPANDED = 2 << 30
 MAX_LINE = 32 << 20
 FORMAT = 'engel.profile/1'
+LEGACY_FORMATS = frozenset({'vissarionovich.profile/1'})
 PLACEMENT_TABLES = ('placement_runs', 'placement_items', 'placement_pending', 'placement_changes')
 # Logical names and columns always come from this application and a local schema.
 TABLES = {
@@ -68,7 +69,7 @@ def export(db):
                     count = 0
                     with z.open(name,'w') as member:
                         for row in conn.execute(query):
-                            if table=='settings' and row['key'] not in AppSettings.model_fields:
+                            if table=='settings' and (row['key']=='proxy_url' or row['key'] not in AppSettings.model_fields):
                                 continue
                             line = (encode(list(row))+'\n').encode()
                             total += len(line)
@@ -96,7 +97,7 @@ def _restore_tables(db,z):
         raise ValueError('文件清单不符合档案格式')
     meta = json.loads(z.read('manifest.json'))
     version = meta['schema']
-    if meta['format'] != FORMAT or type(version) is not int or version not in (5,6,SCHEMA_VERSION):
+    if meta['format'] not in {FORMAT, *LEGACY_FORMATS} or type(version) is not int or version not in (5,6,SCHEMA_VERSION):
         raise ValueError('不支持此档案版本或缺少数据')
     # Older archives lack all placement data. The network is likewise all or none.
     schema = TABLES.copy()
@@ -138,9 +139,12 @@ def _restore_tables(db,z):
                                 not all(isinstance(v, str) and v.strip() for v in values)
                                 or not isinstance(json.loads(values[cols.index('payload')]), dict)):
                             raise ValueError('水平测试记录格式不正确')
-                        if table=='settings' and values[0] not in AppSettings.model_fields:
-                            raise ValueError('档案包含非便携配置')
-                        conn.execute(insert,values)
+                        # Old backups contain a default-on online upgrade switch. Verify
+                        # its bytes, but never interpret it as consent to Wikimedia.
+                        if not (table=='settings' and values[0]=='audio_prefetch_online'):
+                            if table=='settings' and (values[0]=='proxy_url' or values[0] not in AppSettings.model_fields):
+                                raise ValueError('档案包含非便携配置')
+                            conn.execute(insert,values)
                         digest.update(line)
                         count += 1
                 if count!=info['count'] or digest.hexdigest()!=info['sha256']:

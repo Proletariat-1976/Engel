@@ -1,6 +1,6 @@
 [project]
 name = "engel"
-version = "0.1.0"
+version = "1.0.0"
 description = "Engel: Local-first active output vocabulary and morphology trainer (EN/DE, plugin-extensible)"
 license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.13"

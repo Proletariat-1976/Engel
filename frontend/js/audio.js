@@ -44,6 +44,28 @@ class SoundAndSpeechController {
     this._player.playbackRate = this.speed;
   }
 
+  setStatus() {}
+
+  voicePicker() {
+    return "";
+  }
+
+  initReadingControls() {}
+
+  bindRead(button, lang, text, kind = "sentence") {
+    if (!button) return;
+    if (!text || !text.trim()) {
+      button.disabled = true;
+      return;
+    }
+    button.disabled = false;
+    button.onclick = () => this.speak(lang, text, kind, { force: true });
+  }
+
+  cancelReadings() {}
+
+  bufferReadings() {}
+
   _ensureCtx() {
     if (!this._ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;

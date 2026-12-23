@@ -1,8 +1,9 @@
 import { api } from "./api.js";
 import { audioGuide, sound } from "./audio.js";
 import { AntiIdleTimer } from "./timer.js";
-import { esc, bindBatch, openBookTools, openDictionaries } from "./catalog.js";
-import { riverPrint } from './river.js';
+import { displayGloss, displayTranslation, esc, bindBatch, openBookTools, openDictionaries } from "./catalog.js";
+import { coverMarkup, bindEpigraph, planBreakdown } from './cover.js';
+import { openCoverScope } from './cover-scope.js';
 import { bindComparisons, readingNotes } from './lexicon.js';
 import { bindPager, bindRemoval, bindIndex } from './library.js';
 import { practiceView } from './practice.js';
@@ -26,7 +27,6 @@ const state = {
   overriding: false,
   savingEntry: false,
   settings: null,
-  coverData: null,
   plugins: [
     { code: "en", display_name: "English", native_label: "英语 · English", special_chars: [] },
     { code: "de", display_name: "Deutsch", native_label: "德语 · Deutsch", special_chars: ["ä", "ö", "ü", "ß", "Ä", "Ö", "Ü"] },
@@ -138,6 +138,7 @@ function applyTheme(theme) {
 }
 
 function setActiveNav(view) {
+  sound.cancelReadings();
   if (state.view === 'practice' || state.view === 'placement') {
     if (view === 'study') sound.stopSpeech();
     sound.lastSpoken = null;
@@ -169,7 +170,11 @@ function openModal(title, htmlContent, bindFn) {
   }
   const onClose = () => {
     dlg.removeEventListener("close", onClose);
-    if (!dlg.open) body.replaceChildren();
+    if (!dlg.open) {
+      if (body.querySelector('.lex-sheet')) sound.stopSpeech();
+      body.replaceChildren();
+      sound.bufferReadings();
+    }
     if (shouldResumeTimer && state.view === "study" && !state.lastSubmit?.committed && document.hasFocus()) {
       timer.resume();
     }
@@ -465,20 +470,14 @@ function editDailyPlan(s) {
 
 function dailyProgress(s) {
   const mode = s.daily_review_mode;
-  const pending = s.due_words - s.deferred_reviews;
-  const short = mode === 'target' ? s.review_remaining - pending - s.early_reviews : 0;
-  const notes = [s.new_available && `可学新词 ${s.new_available}`, s.ready_stage0 && `待首测 ${s.ready_stage0}`,
-    pending && `到期可练 ${pending}`, s.early_reviews && `提前补足 ${s.early_reviews}`,
-    s.deferred_reviews && `限额外到期 ${s.deferred_reviews}`, s.in_session_retests && `待复测 ${s.in_session_retests}`,
-    s.due_reviews > s.due_words && `纠错或形态 ${s.due_reviews - s.due_words}`,
-    short > 0 && `可用旧词不足，还差 ${short} 个`,
-    s.new_available + s.introduced_today < s.daily_new_limit && '当前范围新词不足'];
+  const {notes, recognition} = planBreakdown(s);
+  if (s.new_available) notes.unshift(`可学新词 ${s.new_available}`);
   return `<div class="daily">
     <span>新学 <b>${s.introduced_today}</b> / ${s.daily_new_limit}</span>
     <span>复习 <b>${s.reviewed_today}</b>${mode === 'due' ? '' : ` / ${s.daily_review_limit}`} · ${reviewModes[mode]}</span>
     <button class="text-btn accent" id="btn-daily-plan">调整每日计划</button>
-    <div class="plan-note">${notes.filter(Boolean).join('　·　') || '当前范围暂无待练任务'}</div>
-    ${s.recognition?.enabled ? `<div class="plan-note">认读 · 待学 ${s.recognition.new_available} · 到期 ${s.recognition.due_reviews} · 短步长 ${s.recognition.short_steps}</div>` : ''}
+    <div class="plan-note">${notes.join('　·　') || '当前范围暂无待练任务'}</div>
+    ${recognition ? `<div class="plan-note">${recognition}</div>` : ''}
   </div>`;
 }
 
@@ -489,7 +488,7 @@ async function renderCover() {
   try {
     const data = await api.getCover(reqLang);
     if (seq !== state.viewSeq || reqLang !== state.currentLang) return;
-    state.coverData = data;
+    sound.setStatus(data.audio_status);
     if (data.plugins?.length) {
       state.plugins = data.plugins;
     }
@@ -498,54 +497,24 @@ async function renderCover() {
     }
     renderTopbarLangSwitcher();
 
-    const q = data.quote;
     const s = data.queue_summary;
-    const meta = currentPluginMeta();
-    const { books, studied } = data.reading;
-    const names = books.map(b => b.title + (b.level ? ` · ${b.level === '?' ? '未分级' : b.level}` : ''));
-    const empty = !data.total_entries && !data.scope_count;
-    const title = empty ? '导入第一本词书' : books.length === 1 ? books[0].title : `${meta.display_name} 词书`;
-    const scope = names.length ? names.join('　/　') : '尚无可训练的义项，请选择词书或录入新词。';
-    const subtitle = empty ? '当前语种还没有词条。请选择 .vbook 词包、粘贴词表或手动录入新词。' : books.length === 1 ? `当前词书　·　${books[0].level === '?' ? '未分级' : books[0].level || '全部等级'}` : scope;
-
-    vp.innerHTML = `
-      <div class="frontispiece">
-        <section class="volume">
-          <div class="kicker">${esc(meta.display_name)}　 /　 今日学习 <button id="cover-profile" class="text-btn" title="切换学习档案">${esc(data.profile.name)}</button></div>
-          <h1>${esc(title)}</h1>
-          <p class="selected-books" title="${esc(empty ? subtitle : scope)}">${esc(subtitle)}</p>
-          ${empty ? '' : dailyProgress(s)}
-          <div class="volume-actions">
-            <button id="btn-start-study" class="btn btn-primary">${empty ? '导入词包' : data.scope_count ? studied || s.ready_stage0 ? '继续学习' : '开始学习' : '选择词书'} <kbd>Enter ↵</kbd></button>
-            ${empty ? '' : `<button id="btn-practice" class="text-btn accent">自由训练</button>
-            <button id="btn-placement" class="text-btn accent">水平测试与过筛</button>`}
-            <button id="cover-books" class="text-btn">管理词书 →</button>
-            <button id="btn-go-capture" class="text-btn">录新词</button>
-          </div>
-          ${empty ? '' : `<div class="reading-progress">
-            <div>已练义项 · 当前范围<span>${studied.toLocaleString()} / ${data.scope_count.toLocaleString()}</span></div>
-            <progress aria-label="当前范围内已练义项" max="${data.scope_count || 1}" value="${studied}"></progress>
-            <small>词库共 ${data.total_entries.toLocaleString()} 项　·　跨书同义项只计一次</small>
-          </div>`}
-        </section>
-        <section class="leaf">
-          <div class="engraving">${riverPrint()}</div>
-          ${q?.text ? `<blockquote class="epigraph" id="epigraph-slot" aria-live="polite">${renderEpigraphInner(q)}</blockquote>` : ''}
-        </section>
-      </div>
-    `;
-
-    bindQuoteNext();
-    vp.querySelector('#cover-profile').onclick = renderSettings;
-    vp.querySelector('#cover-books').onclick = () => renderLibrary(true);
-    const start = vp.querySelector('#btn-start-study');
-    const capture = vp.querySelector('#btn-go-capture');
-    if (empty) {
-      start.onclick = () => { state.captureTab = 'batch'; renderCapture(); };
-      capture.onclick = () => { state.captureTab = 'single'; renderCapture(); };
-      return;
-    }
+    vp.innerHTML = coverMarkup(data, currentPluginMeta().display_name, reviewModes);
+    const isCurrent = () => seq === state.viewSeq && reqLang === state.currentLang;
+    const manage = () => renderLibrary(true);
+    const choose = () => openCoverScope({lang:reqLang, openModal, refresh:renderCover, manage, isCurrent, showToast});
+    vp.querySelectorAll('[data-choose-books]').forEach(button => { button.onclick = choose; });
+    bindEpigraph(vp.querySelector('#epigraph-slot'), data, {
+      openModal,
+      isCurrent,
+      onError: showToast,
+      async savePreferences(patch) {
+        const saved = await api.saveQuotePreferences(patch);
+        if (state.settings) for (const key of Object.keys(patch)) state.settings[key] = saved[key];
+        return saved;
+      },
+    });
     vp.querySelector('#btn-daily-plan').onclick = () => editDailyPlan(s);
+    vp.querySelector('#cover-profile').onclick = renderSettings;
     vp.querySelector('#btn-practice').onclick = () => renderPractice();
     const placement = vp.querySelector('#btn-placement');
     placement.onclick = renderPlacement;
@@ -554,43 +523,13 @@ async function renderCover() {
     };
     if (data.verify_count != null) remind(data);
     else api.placementOverview(state.currentLang,true).then(remind).catch(() => {});
-    start.onclick = () => data.scope_count ? startStudy(false) : renderLibrary(true);
-    capture.onclick = () => renderCapture();
+    vp.querySelector('#cover-books').onclick = manage;
+    vp.querySelector('#btn-start-study').onclick = data.scope_count ? () => startStudy(false) : choose;
+    document.getElementById("btn-go-capture").addEventListener("click", () => renderCapture());
   } catch (err) {
+    if (seq !== state.viewSeq || reqLang !== state.currentLang) return;
     vp.innerHTML = `<div class="page-wrap"><p>加载封面失败：${esc(err.message)}</p></div>`;
   }
-}
-
-function renderEpigraphInner(q) {
-  return `
-    <p class="quote-text ${q.text.length>120?'long':''}">${esc(q.text)}</p>
-    ${q.translation ? `<p class="quote-translation">${esc(q.translation)}</p>` : ""}
-    <span class="quote-source">—— ${esc(q.author)}${q.source ? `，${esc(q.source)}` : ""}</span>
-    <div class="quote-footer" ${state.coverData.single_quote ? 'hidden' : ''}>
-      <button id="btn-next-quote" class="text-btn">换一条</button>
-    </div>
-  `;
-}
-
-function bindQuoteNext() {
-  const btn = document.getElementById("btn-next-quote");
-  if (!btn || !state.coverData) return;
-  btn.onclick = async () => {
-    btn.disabled = true;
-    try {
-      const res = await api.nextQuote(state.coverData.quote.id);
-      if (!btn.isConnected) return;
-      state.coverData.quote = res.quote;
-      const slot = document.getElementById("epigraph-slot");
-      if (slot) {
-        if (!res.quote?.text) return slot.remove();
-        slot.innerHTML = renderEpigraphInner(res.quote);
-        bindQuoteNext();
-      }
-    } catch (err) {
-      showToast(err.message);
-    } finally { btn.disabled = false; }
-  };
 }
 
 // ---------------------------------------------------------------------------
@@ -746,6 +685,7 @@ function renderRecognition() {
     <section class="recognition-card" aria-label="认读卡">
       <h2>${esc(r.headword)}</h2><p>${esc(r.ipa || '')} ${esc(r.pos || '')}</p>
       <button id="btn-audio-clue" type="button" class="btn btn-sm">播放读音</button>
+      ${sound.voicePicker(cue.lang)}
       ${cue.flipped ? `<div id="recognition-reveal" aria-live="polite">
         <p class="recognition-gloss">${esc(r.gloss_zh)}</p>
         ${r.gloss_l2 ? `<p>${esc(r.gloss_l2)}</p>` : ''}
@@ -766,7 +706,8 @@ function renderRecognition() {
   </div>`;
   bindStudyFilter(vp);
   bindRecognitionOverride(vp,last);
-  vp.querySelector('#btn-audio-clue').onclick = () => sound.speak(cue.lang,r.headword,'word',{force:true});
+  sound.bindRead(vp.querySelector('#btn-audio-clue'),cue.lang,r.headword,'word');
+  sound.bufferReadings();
   vp.querySelector('#recognition-flip')?.addEventListener('click',()=>recognitionAction('flip'));
   vp.querySelector('#recognition-example')?.addEventListener('click',()=>recognitionAction('example'));
   vp.querySelectorAll('[data-recognition-rating]').forEach(btn=>btn.onclick=()=>scoreRecognition(Number(btn.dataset.recognitionRating)));
@@ -955,7 +896,7 @@ function renderStage0Body() {
           : "[不规则三态]";
     familyHtml = `<div class="family-line">
          <span>${partsText}</span>
-         <span class="tag-sub">${classTag}${p.separable ? ` · 可分(${esc(p.prefix)}-)` : ""}</span>
+         <span class="tag-sub">${classTag}</span>
        </div>`;
   }
 
@@ -967,18 +908,19 @@ function renderStage0Body() {
        </div>`
     : "";
 
-  const rootHtml = p.root_family
-    ? `<div class="root-note">← 继承母词根 <strong>${esc(p.root_family.headword)}</strong>（${esc(p.root_family.gloss_zh)}）${p.root_family.principal_parts?.length ? ` · ${p.root_family.principal_parts.map(esc).join(" · ")}` : ""}</div>`
-    : "";
-
-  const sampleUsage = p.usages?.find(u => u.id === p.sample_context?.usage_id);
+  const gloss = displayGloss(p);
+  const glossL2 = p.gloss_l2?.trim();
+  const usageIpa = p.usage_ipa || p.extra_fields?.usage_ipa || {};
+  const usages = p.usages || p.extra_fields?.usages || [];
+  const sampleUsage = usages.find(u => u.id === p.sample_context?.usage_id);
+  const sampleMeta = sampleUsage ? [sampleUsage.pos, usageIpa[sampleUsage.id], displayGloss(sampleUsage)].filter(Boolean).join(' · ') : '';
   const sampleHtml = p.sample_context
     ? `<div class="sample-sentence">
          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
            <div class="l2-line">${esc(p.sample_context.sentence_filled)}</div>
            <button id="btn-s0-play-sent" type="button" class="audio-btn" title="朗读例句 (2)">🔊 例句 <kbd>2</kbd></button>
          </div>
-         <div class="zh-line">${sampleUsage ? `${esc(sampleUsage.pos)} · ${esc(sampleUsage.gloss_en || sampleUsage.gloss_zh)}　` : ''}${esc(p.sample_context.translation_en || p.sample_context.translation_zh)}</div>
+         <div class="zh-line">${sampleMeta ? `${esc(sampleMeta)}　` : ''}${esc(displayTranslation(p.sample_context))}</div>
        </div>`
     : "";
 
@@ -994,20 +936,20 @@ function renderStage0Body() {
         <span>${esc(p.headword)}</span>
         ${p.ipa ? `<span class="ipa-text">${esc(p.ipa)}</span>` : ""}
         <button id="btn-s0-play-word" type="button" class="audio-btn" title="朗读词条 (1)">🔊 读音 <kbd>1</kbd></button>
+        ${sound.voicePicker(state.cue.lang)}
       </div>
 
       ${familyHtml}
       ${nounHtml}
-      ${rootHtml}
 
       <hr class="rule">
 
       <div>
-        <div class="gloss-zh">${esc(p.gloss_bridge || p.gloss_zh)}</div>
-        ${p.gloss_l2 && !(p.usages?.length > 1) ? `<div class="gloss-l2">${esc(p.gloss_l2)}</div>` : ""}
+        <div class="gloss-zh">${esc(gloss)}</div>
+        ${glossL2 && glossL2 !== gloss && usages.length < 2 ? `<div class="gloss-l2">${esc(glossL2)}</div>` : ""}
       </div>
 
-      ${p.etymology_note ? `<div class="etym-text">${esc(p.etymology_note)}${p.cognates?.length ? ` · 同源：${p.cognates.map(esc).join(" / ")}` : ""}</div>` : ""}
+      ${p.etymology_note ? `<div class="etym-text">${esc(p.etymology_note)}</div>` : ""}
 
       ${sampleHtml}
       ${readingNotes(p)}
@@ -1027,14 +969,9 @@ function renderStage0Body() {
 
   bindSovereigntyInlineControls();
   const s0Lang = state.cue.lang;
-  document.getElementById("btn-s0-play-word")?.addEventListener("click", () => {
-    sound.speak(s0Lang, p.headword, "word", { force: true });
-  });
-  document.getElementById("btn-s0-play-sent")?.addEventListener("click", () => {
-    if (p.sample_context?.sentence_filled) {
-      sound.speak(s0Lang, p.sample_context.sentence_filled, "sentence", { force: true });
-    }
-  });
+  sound.bindRead(body.querySelector('#btn-s0-play-word'), s0Lang, p.headword, 'word');
+  sound.bindRead(body.querySelector('#btn-s0-play-sent'), s0Lang, p.sample_context?.sentence_filled, 'sentence');
+  sound.bufferReadings();
   document.getElementById("btn-s0-prev")?.addEventListener("click", () => navigateStage0(-1));
   document.getElementById("btn-s0-quiz-now")?.addEventListener("click", () => startStudy(true));
   if (sound.autoplay) {
@@ -1055,6 +992,16 @@ function collectCurrentAnswers(cue) {
     return groups.map((parts) => parts.join(" "));
   }
   return inputs.map((inp) => inp.value);
+}
+
+function bridgeAidHtml(cue) {
+  if (cue.card_type !== 'concept_recall' || ![2, 3].includes(cue.stage) || !cue.gloss_l2 ||
+      !['cloze', 'bare_cue'].includes(cue.mode) || cue.bridge_only || cue.zh_only) return '';
+  const english = cue.bridge_lang === 'en';
+  if (english && (cue.lang !== 'de' || !['B1','B2','C1','C2'].includes(cue.cefr_level))) return '';
+  const shown = english ? cue.assisted_bridge : cue.assisted_zh;
+  if (shown) return `<div class="zh-aid">桥接辅助 · ${esc(shown)}</div>`;
+  return `<div class="zh-aid" aria-live="polite"><button id="btn-zh-aid" class="text-btn" type="button" title="提供桥接释义，本题按辅助回忆记录">看桥接释义</button></div>`;
 }
 
 function renderActiveBody() {
@@ -1148,7 +1095,7 @@ function renderActiveBody() {
     <div style="display:flex;flex-direction:column;gap:1.35rem">
       ${mainStageHtml}
       ${cue.resumed ? `<div class="book-note">继续上次的题目${cue.attempt_number>1?' · 重试中':''}${cue.aids?.length?' · 已保留辅助记录':''}</div>` : ''}
-      ${cue.assisted_zh ? `<div class="zh-aid">桥接辅助 · ${esc(cue.assisted_zh)}</div>` : cue.gloss_l2 && cue.stage>=2 && cue.card_type==='concept_recall' ? `<div class="zh-aid" aria-live="polite"><button id="btn-zh-aid" class="text-btn" type="button" title="提供桥接释义，本题按辅助回忆记录">看桥接释义</button></div>` : ''}
+      ${bridgeAidHtml(cue)}
       ${charBarHtml}
       <div id="hints-area" class="hints-area">${renderHintsHtml(cue)}</div>
 
@@ -1364,10 +1311,13 @@ function renderActiveBody() {
     const seq = state.viewSeq;
     state.hintLoading = true;
     try {
-      const {gloss_zh} = await api.requestHint({card_id:cue.card_id,question_id:cue.question_id,mode:cue.mode,chinese:true});
+      const result = await api.requestHint({card_id:cue.card_id,question_id:cue.question_id,mode:cue.mode,bridge:true});
       if (seq !== state.viewSeq || !button.isConnected) return;
-      state.aids.used_chinese = true;
-      button.parentElement.textContent = `桥接辅助 · ${gloss_zh}`;
+      const english = cue.bridge_lang === 'en';
+      const gloss = english ? result.gloss_en : result.gloss_zh;
+      if (!gloss) throw Error('本题没有可切换的桥接释义');
+      state.cue[english ? 'assisted_bridge' : 'assisted_zh'] = gloss;
+      button.parentElement.textContent = `桥接辅助 · ${gloss}`;
       (state.lastFocusedInput || inputs[0])?.focus();
     } catch (err) { if(seq===state.viewSeq) showToast(err.message); }
     finally { if(seq===state.viewSeq) state.hintLoading=false; }
@@ -1602,7 +1552,7 @@ function renderHighlightedSentence(revealInfo) {
 function recallNote(res) {
   const event = res.recall;
   if (!event) return '';
-  const labels={audio:'听音',zh:'桥接辅助',text:'文字提示',letters:'字母提示',paste:'粘贴',reveal:'揭晓'};
+  const labels={audio:'听音',zh:'桥接辅助',bridge:'桥接辅助',text:'文字提示',letters:'字母提示',paste:'粘贴',reveal:'揭晓'};
   const notes=event.aids.map(key=>labels[key]);
   if (event.retry) notes.push('重试');
   if (event.retest) notes.push('复测');
@@ -1677,25 +1627,28 @@ function renderFeedback(res) {
   let revealHtml = "";
   if (!g.free_retry && res.reveal_info) {
     const r = res.reveal_info;
+    const gloss = displayGloss(r), glossL2 = r.gloss_l2?.trim();
+    const translation = displayTranslation(r);
     revealHtml = `
       <div class="reveal-note">
         <div class="audio-row">
           <div class="audio-head-info">
             <strong>${esc(r.headword)}</strong>
             ${r.ipa ? `<span class="ipa-text">${esc(r.ipa)}</span>` : ""}
-            <span style="color:var(--muted)">${r.pos ? esc(r.pos)+' · ' : ''}${esc(r.gloss_bridge || r.gloss_zh)}</span>
+            <span style="color:var(--muted)">${[r.pos, gloss].filter(Boolean).map(esc).join(' · ')}</span>
           </div>
           <div class="audio-btn-group">
             <button id="btn-play-word" type="button" class="audio-btn" title="朗读单词 (5)">🔊 单词 <kbd>5</kbd></button>
             ${r.sentence_filled ? `<button id="btn-play-sent" type="button" class="audio-btn" title="朗读整句 (6)">🔊 整句 <kbd>6</kbd></button>` : ""}
             <button id="btn-play-slow" type="button" class="audio-btn" title="0.8× 慢速复听 (7)">0.8× <kbd>7</kbd></button>
+            ${sound.voicePicker(cue.lang)}
           </div>
         </div>
         ${r.principal_parts?.length ? `<div style="font-family:var(--font-mono);font-size:0.88rem;color:var(--main)">${r.principal_parts.map(esc).join(" · ")}</div>` : ""}
         ${r.noun_forms ? `<div style="font-family:var(--font-mono);font-size:0.88rem;color:var(--main)">${esc(r.noun_forms.singular)} / ${esc(r.noun_forms.plural)}</div>` : ""}
-        ${r.gloss_l2 ? `<div class="gloss-l2">${esc(r.gloss_l2)}</div>` : ''}
+        ${glossL2 && glossL2 !== gloss ? `<div class="gloss-l2">${esc(glossL2)}</div>` : ''}
         ${r.sentence_filled ? `<div class="reveal-line">${renderHighlightedSentence(r)}</div>` : ""}
-        ${r.translation_en || r.translation_zh ? `<div style="font-size:0.88rem;color:var(--sub)">${esc(r.translation_en || r.translation_zh)}</div>` : ""}
+        ${translation ? `<div style="font-size:0.88rem;color:var(--sub)">${esc(translation)}</div>` : ""}
         ${r.etymology_note ? `<div style="font-size:0.84rem;color:var(--sub)">词源：${esc(r.etymology_note)}</div>` : ""}
         ${readingNotes(r)}
       </div>
@@ -1849,7 +1802,7 @@ function renderFeedback(res) {
   const addCtxBtn = document.getElementById("btn-add-extra-ctx");
   if (addCtxBtn) {
     addCtxBtn.addEventListener("click", () => {
-      openAddContextModal(cue.entry_source, cue.entry_id, cue.lang, cue.unlocked_tier);
+      openAddContextModal(cue.entry_source, cue.entry_id, cue.lang, cue.unlocked_tier, null, [], res.reveal_info?.usages || []);
     });
   }
 
@@ -1864,12 +1817,9 @@ function renderFeedback(res) {
 
   if (res.reveal_info) {
     const r = res.reveal_info;
-    document.getElementById("btn-play-word")?.addEventListener("click", () => {
-      sound.speak(cue.lang, r.headword, "word", { force: true });
-    });
-    document.getElementById("btn-play-sent")?.addEventListener("click", () => {
-      if (r.sentence_filled) sound.speak(cue.lang, r.sentence_filled, "sentence", { force: true });
-    });
+    sound.bindRead(slot.querySelector('#btn-play-word'), cue.lang, r.headword, 'word');
+    sound.bindRead(slot.querySelector('#btn-play-sent'), cue.lang, r.sentence_filled, 'sentence');
+    sound.bufferReadings();
     document.getElementById("btn-play-slow")?.addEventListener("click", () => {
       const target = r.sentence_filled || r.headword;
       const kind = r.sentence_filled ? "sentence" : "word";
@@ -2086,7 +2036,7 @@ function renderBatchImportPanel() {
     }, 250);
   });
 
-  bindBatch({ lang, showToast, study: () => startStudy(false), browse: id => {
+  bindBatch({ lang, showToast, renderNotes: readingNotes, study: () => startStudy(false), browse: id => {
     state.libBook = id;
     state.libLevel = state.libQuery = '';
     state.libOffset = 0;
@@ -2099,6 +2049,8 @@ function renderSingleCapturePanel() {
   const box = document.getElementById("capture-tab-body");
   if (!box) return;
   const isDe = state.currentLang === "de";
+  const target = document.getElementById('capture-book');
+  const recognition = () => state.books.find(b=>b.id===target.value)?.study_mode === 'recognition';
 
   box.innerHTML = `
     <form id="capture-form" style="display:flex;flex-direction:column;gap:1.25rem;padding-top:0.5rem">
@@ -2160,13 +2112,13 @@ function renderSingleCapturePanel() {
 
       <div class="sub-block">
         <div style="display:flex;align-items:center;justify-content:space-between">
-          <span style="font-size:0.9rem;color:var(--muted)">挖空例句池（用 <code>___</code> 表示空位，双空放两个 <code>___</code>）</span>
+          <span id="cap-context-label" style="font-size:0.9rem;color:var(--muted)"></span>
           <button id="btn-add-ctx-row" type="button" class="text-btn accent">+ 加一条例句</button>
         </div>
         <div id="cap-contexts-list" style="display:flex;flex-direction:column;gap:12px"></div>
       </div>
 
-      <label class="checkbox-row">
+      <label class="checkbox-row" id="cap-skip-label">
         <input id="cap-skip-stage0" type="checkbox">
         <span>我已了解含义，跳过新词预览直接进入盲测</span>
       </label>
@@ -2258,6 +2210,10 @@ function renderSingleCapturePanel() {
 
   const renderContextRows = () => {
     const list = document.getElementById("cap-contexts-list");
+    const read = recognition();
+    document.getElementById('cap-context-label').textContent = read ? '完整例句与中译（可不填，最多两条）' : '挖空例句池（每个空位用 ___ 表示）';
+    document.getElementById('cap-skip-label').hidden = read;
+    document.getElementById('btn-add-ctx-row').disabled = read && state.captureContexts.length >= 2;
     list.innerHTML = state.captureContexts
       .map(
         (ctx, idx) => `
@@ -2268,14 +2224,14 @@ function renderSingleCapturePanel() {
         </div>
         <div class="form-grid">
           <div class="form-group full">
-            <label>挖空例句（含 ___）*</label>
+            <label>${read ? '目标语完整例句' : '挖空例句（含 ___）'}</label>
             <input class="input ctx-sentence" value="${esc(ctx.sentence)}" placeholder="${isDe ? "Gestern ___ er das Buch ___." : "The team remains ___ about the final outcome."}">
           </div>
-          <div class="form-group">
+          <div class="form-group" ${read ? 'hidden' : ''}>
             <label>空位答案（多空用 | 分隔）*</label>
             <input class="input ctx-answers" value="${esc((ctx.blank_answers || [ctx.target_form || ""]).join("|"))}" placeholder="${isDe ? "der Tisch 或 nahm|mit" : "optimistic 或 take|for granted"}">
           </div>
-          <div class="form-group">
+          <div class="form-group" ${read ? 'hidden' : ''}>
             <label>难度层级 · 时态提示</label>
             <div style="display:flex;gap:8px">
               <select class="select ctx-tier" style="max-width:130px">
@@ -2287,10 +2243,10 @@ function renderSingleCapturePanel() {
             </div>
           </div>
           <div class="form-group">
-            <label>例句译文</label>
+            <label>${read ? '中文译文' : '例句译文'}</label>
             <input class="input ctx-trans" value="${esc(ctx.translation_zh || "")}" placeholder="例句译文">
           </div>
-          <div class="form-group">
+          <div class="form-group" ${read ? 'hidden' : ''}>
             <label>句级近义词白名单（逗号分隔）</label>
             <input class="input ctx-syns" value="${esc((ctx.valid_synonyms || []).join(", "))}" placeholder="hopeful, confident">
           </div>
@@ -2333,6 +2289,11 @@ function renderSingleCapturePanel() {
 
   renderMorphFields();
   renderContextRows();
+  target.onchange = () => {
+    state.captureBook = target.value;
+    syncContextRowsFromDom();
+    renderContextRows();
+  };
   langSel.addEventListener("change", () => {
     if (langSel.value !== state.currentLang) {
       switchLanguageWorkspace(langSel.value);
@@ -2407,8 +2368,16 @@ function renderSingleCapturePanel() {
       if (pp) morphology.past_participle = pp;
     }
 
-    const rawValid = state.captureContexts.filter((c) => c.sentence || c.blank_answers.length);
+    const read = recognition();
+    const rawValid = state.captureContexts.filter(c=>c.sentence || (read ? c.translation_zh : c.blank_answers.length));
     for (const c of rawValid) {
+      if (read) {
+        if (!c.sentence || c.sentence.includes('___') || !c.translation_zh) {
+          showToast('认读例句必须是无挖空的完整句，并填写中文译文');
+          return;
+        }
+        continue;
+      }
       if (!c.sentence || !c.blank_answers.length) {
         showToast("已填写的例句必须同时包含挖空句与空位答案");
         return;
@@ -2424,7 +2393,8 @@ function renderSingleCapturePanel() {
         return;
       }
     }
-    const validContexts = rawValid.length
+    if (read && rawValid.length > 2) return showToast('每个认读义项最多两条例句');
+    const validContexts = read ? rawValid.map(({sentence,translation_zh})=>({sentence,translation_zh})) : rawValid.length
       ? rawValid
       : [
           {
@@ -2460,7 +2430,7 @@ function renderSingleCapturePanel() {
         etymology_note: document.getElementById("cap-etym").value.trim(),
         morphology,
         contexts: validContexts,
-        skip_stage0: document.getElementById("cap-skip-stage0").checked,
+        skip_stage0: !read && document.getElementById("cap-skip-stage0").checked,
       });
       if (!saveBtn?.isConnected) return;
       showToast(saved.reused ? `已沿用「${headword}」的学习记录，保留原词条并合并新例句` : `已保存「${headword}」`);
@@ -2544,7 +2514,7 @@ function renderShelf(catalog, seq) {
     <div class="toolbar"><label class="checkbox-row"><input type="checkbox" data-select-all>全选可移除词书</label>
       <button type="button" class="btn btn-sm btn-danger" data-bulk-remove disabled>移除所选</button></div>
     ${books.map(b => `<div class="shelf-row" data-book="${esc(b.id)}">
-      <label class="shelf-title">${b.kind === 'custom' ? `<input type="checkbox" data-pick value="${esc(b.id)}" ${picked.has(b.id)?'checked':''}>` : '<span class="book-fixed">保留</span>'}
+      <label class="shelf-title">${b.kind !== 'personal' ? `<input type="checkbox" data-pick value="${esc(b.id)}" ${picked.has(b.id)?'checked':''}>` : '<span class="book-fixed">保留</span>'}
         ${esc(b.title)}${b.study_mode==='recognition' ? ' · 认读' : ''}</label>
       <label class="checkbox-row"><input type="checkbox" role="switch" data-training ${b.enabled ? 'checked' : ''} aria-label="${esc(b.title)} 参加训练">训练</label>
       <span class="book-note">已练 ${b.studied} / ${b.total}</span>
@@ -2621,6 +2591,7 @@ async function renderLibrary(manage = false) {
   const seq = setActiveNav("library");
   const vp = document.getElementById("viewport");
   const meta = currentPluginMeta();
+  const searchLabel = state.currentLang === 'en' ? '搜索词目、随学词或中文释义' : '搜索词目或释义';
 
   vp.innerHTML = `
     <div class="page-wrap folio-library">
@@ -2630,7 +2601,7 @@ async function renderLibrary(manage = false) {
           <h2>${esc(meta.display_name)} 词库</h2>
           <select id="lib-book" class="inline-select" aria-label="筛选词书"></select>
           <select id="lib-level" class="inline-select" aria-label="筛选词条等级">${levelOptions(state.libLevel)}</select>
-          <input id="lib-search" type="search" aria-label="搜索词目或释义" class="input" value="${esc(state.libQuery)}" placeholder="搜索词目或释义…">
+          <input id="lib-search" type="search" aria-label="${searchLabel}" class="input" value="${esc(state.libQuery)}" placeholder="${searchLabel}…">
           <label class="checkbox-row" style="font-size:0.86rem">
             <input id="lib-show-susp" type="checkbox" ${state.libIncludeSuspended ? "checked" : ""}>
             <span>显示已封存</span>
@@ -2642,7 +2613,8 @@ async function renderLibrary(manage = false) {
       <aside ${manage ? '' : 'hidden'} id="book-shelf" class="book-shelf">正在读取词书…</aside>
       <div class="folio-grid">
         <section class="folio-index" aria-label="词目索引">
-          <div class="folio-range"><strong id="lib-range" aria-live="polite">正在读取…</strong><span>浏览不改变训练范围</span></div>
+          <div class="folio-range"><strong id="lib-range" aria-live="polite">正在读取…</strong><span>浏览不改变训练范围</span>
+            <div class="index-voice">${sound.voicePicker(state.currentLang)}</div></div>
           <div id="lib-list-slot" class="entry-index"></div>
           <footer id="lib-pagination" aria-label="词库分页"></footer>
         </section>
@@ -2779,7 +2751,7 @@ async function refreshLibraryList(expectedViewSeq) {
       <p>${esc(meta.display_name)} · 当前档案全部词书，最多 ${recall.limit} 道正式首答。重试、延迟复测、自由训练和旧版无行为记录的题目不计入。改分不改变首次表现。</p>
       ${Object.entries(recall.stages).map(([stage,g])=>`${esc(groupNames[stage])} ${g.independent}/${g.total}`).join('　')}
       ${recall.holdout?.total ? `<p>其中满级新语境：独立首答正确 ${recall.holdout.independent}/${recall.holdout.total}。每张概念卡只测一次。</p>` : ''}
-      <p>首次手误 ${recall.typos}　直接揭晓 ${recall.revealed}　桥接辅助 ${recall.aids.zh||0}　听音 ${recall.aids.audio||0}　文字 ${recall.aids.text||0}　字母 ${recall.aids.letters||0}　粘贴 ${recall.aids.paste||0}（辅助可重叠）</p>
+      <p>首次手误 ${recall.typos}　直接揭晓 ${recall.revealed}　桥接辅助 ${(recall.aids.zh||0)+(recall.aids.bridge||0)}　听音 ${recall.aids.audio||0}　文字 ${recall.aids.text||0}　字母 ${recall.aids.letters||0}　粘贴 ${recall.aids.paste||0}（辅助可重叠）</p>
       ${cal.count ? `<p>已有记忆状态的 ${cal.count} 道概念题：作答前 FSRS 平均预测 ${(cal.mean*100).toFixed(1)}%，实际独立首答正确 ${cal.independent}/${cal.count}。独立拼写比记得词义要求更高，两者不直接等价。</p>` : ''}`;
     const errHtml = (stats.error_tags || []).length
       ? stats.error_tags
@@ -2790,13 +2762,20 @@ async function refreshLibraryList(expectedViewSeq) {
       errStrip.innerHTML = `<span>${esc(meta.display_name)} 高频错因：</span>${errHtml}`;
     }
 
+    const query = reqLang === 'en' ? state.libQuery.toLowerCase() : '';
     const rowsHtml = res.items
       .map((item,index) => {
         const e = item.entry;
+        const family = e.extra_fields?.family_notes;
+        const familyHit = query && !e.headword.toLowerCase().includes(query) && Array.isArray(family) &&
+          family.find(n => String(n?.word || '').toLowerCase().includes(query) || String(n?.meaning || '').includes(query));
         const membership = state.books.filter(b=>item.book_ids.includes(b.id));
         const examples = realExamples(e);
-        const pending = !e.gloss_zh?.trim();
         const readingBook = state.books.find(b=>b.id===state.libBook)?.study_mode === 'recognition';
+        const hasEnglishBridge = !readingBook && (e.bridge_lang || e.extra_fields?.bridge_lang) === 'en';
+        const bridge = hasEnglishBridge ? (e.gloss_en?.trim() || e.extra_fields?.gloss_en?.trim() || e.gloss_bridge?.trim()) : e.gloss_zh?.trim();
+        const pending = !bridge;
+        const gloss = readingBook ? bridge : displayGloss(e);
         const concept = !pending && (item.cards.find(c=>c.card_type===(readingBook ? 'recognition' : 'concept_recall')) || (!readingBook && item.cards[0]));
         const drill = !pending && !readingBook && item.cards.find((c) => c.card_type === "form_drill");
         const isSuspended = concept && concept.lifecycle_state === "suspended";
@@ -2806,7 +2785,7 @@ async function refreshLibraryList(expectedViewSeq) {
           e.pos ? esc(e.pos) : null,
           e.domain ? esc(e.domain) : null,
           level && level !== '?' ? esc(level) : null,
-          e.entry_source === "custom" ? "自建" : null,
+          e.entry_source === "custom" ? "自建" : "内置",
           examples.length ? `${examples.length}句` : '无例句',
         ].filter(Boolean);
 
@@ -2822,9 +2801,9 @@ async function refreshLibraryList(expectedViewSeq) {
         return `
           <div class="entry-item ${isSuspended ? "suspended" : ""}" style="overflow-wrap:anywhere">
             <button type="button" class="index-select" data-select-entry="${index}">
-              <span class="entry-hw">${esc(e.headword)}</span>
+              <span class="entry-hw">${esc(e.headword)}${familyHit ? ` · 随学词 ${esc(familyHit.word)}` : ''}</span>
               <span class="entry-lang">${level && level!=='?' ? esc(level) : esc(e.pos)}</span>
-              <span class="entry-gloss">${pending ? '待补全 · 暂不参与训练' : esc(e.gloss_zh || e.extra_fields?.gloss_en)}</span>
+              <span class="entry-gloss">${gloss ? esc(gloss) : ''}${pending ? `${gloss ? ' · ' : ''}待补全 · 暂不参与训练` : ''}</span>
             </button>
             <details class="index-tools"><summary aria-label="管理 ${esc(e.headword)}" title="词条操作">•••</summary>
                 <span class="entry-meta-mono">${metaChips.join(" · ")}</span>
@@ -2855,7 +2834,8 @@ async function refreshLibraryList(expectedViewSeq) {
               let i = 0;
               const sentence = ctx.sentence.replace(/___/g,()=>ctx.blank_answers[i++] || ctx.target_form);
               const scope = membership.find(b=>b.id===item.scopes[ctx.id]);
-               return `<p>${esc(sentence)}<br><span class="book-note">${esc(ctx.translation_zh)} · ${esc(scope?.title || (item.scopes[ctx.id] ? '原书专属' : '共享语境'))}</span></p>`;
+              const note = [displayTranslation(ctx), scope?.title || (item.scopes[ctx.id] ? '原书专属' : '共享语境')];
+              return `<p>${esc(sentence)}<br><span class="book-note">${note.filter(Boolean).map(esc).join(' · ')}</span></p>`;
             }).join('')}</details>` : ''}
             <div class="entry-meta-mono">${conceptLine}${drillLine}</div>
             </details>
@@ -2870,7 +2850,7 @@ async function refreshLibraryList(expectedViewSeq) {
               state.libSelection,uid=>{state.libSelection=uid;});
     listSlot.querySelectorAll('[data-lib-play]').forEach(btn => {
       const entry = res.items[Number(btn.dataset.libPlay)].entry;
-      btn.onclick = () => sound.speak(entry.lang, entry.headword, 'word', { force: true });
+      sound.bindRead(btn, entry.lang, entry.headword, 'word');
     });
     listSlot.querySelectorAll('[data-books-for]').forEach(btn=>{
       btn.onclick = () => manageMembership(res.items[Number(btn.dataset.booksFor)],expectedViewSeq);
@@ -2912,13 +2892,16 @@ async function refreshLibraryList(expectedViewSeq) {
 
     listSlot.querySelectorAll("[data-lib-addctx]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        const item = res.items.find(r=>r.entry.id===btn.dataset.entryId && r.entry.entry_source===btn.dataset.entrySource);
         openAddContextModal(
           btn.dataset.entrySource,
           btn.dataset.entryId,
           btn.dataset.entryLang,
           0,
           () => refreshLibraryList(expectedViewSeq),
-          res.items.find(r=>r.entry.id===btn.dataset.entryId && r.entry.entry_source===btn.dataset.entrySource)?.book_ids
+          item?.book_ids,
+          item?.entry.extra_fields?.usages || [],
+          state.libBook
         );
       });
     });
@@ -2984,23 +2967,25 @@ function promptCustomFamiliarity(cardId, onDone) {
   );
 }
 
-function openAddContextModal(entrySource, entryId, lang, defaultTier = 0, onSaved = null, bookIds = []) {
+function openAddContextModal(entrySource, entryId, lang, defaultTier = 0, onSaved = null, bookIds = [], usages = [], preferredBook = '') {
   const isDe = lang === "de";
+  const targets = state.books.filter(b=>bookIds.includes(b.id));
+  const share = !targets.length || targets.some(b=>b.study_mode !== 'recognition');
   openModal(
     "追加新例句",
     `
       <form id="mod-ctx-form" style="display:flex;flex-direction:column;gap:0.9rem">
-        ${bookIds.length ? `<label>语境范围<select id="mod-scope" class="select"><option value="">所有词书共享</option>
-          ${state.books.filter(b=>bookIds.includes(b.id)).map(b=>`<option value="${esc(b.id)}">仅 ${esc(b.title)} 启用时</option>`).join('')}</select></label>` : ''}
+        ${targets.length ? `<label>语境范围<select id="mod-scope" class="select">${share ? '<option value="">默写词书共享</option>' : ''}
+          ${targets.map(b=>`<option value="${esc(b.id)}" ${b.id===preferredBook?'selected':''}>${esc(b.title)}${b.study_mode==='recognition'?' · 认读':' · 默写'}</option>`).join('')}</select></label>` : ''}
         <div class="form-group">
-          <label>挖空例句（含 ___）*</label>
+          <label id="mod-sentence-label" for="mod-sentence">挖空例句（含 ___）*</label>
           <input id="mod-sentence" class="input" required placeholder="${isDe ? "Gestern ___ er den Zug." : "The report ___ the previous findings."}">
         </div>
-        <div class="form-group">
+        <div class="form-group" data-cloze-field>
           <label>空位答案（双空用 | 分隔）*</label>
           <input id="mod-answers" class="input" required placeholder="${isDe ? "nahm 或 nahm|mit" : "accounts for 或 take|for granted"}">
         </div>
-        <div class="form-grid">
+        <div class="form-grid" data-cloze-field>
           <div class="form-group">
             <label>难度层级</label>
             <select id="mod-tier" class="select">
@@ -3014,8 +2999,10 @@ function openAddContextModal(entrySource, entryId, lang, defaultTier = 0, onSave
             <input id="mod-tense" class="input" placeholder="选填">
           </div>
         </div>
+        ${usages.length ? `<label data-cloze-field>例句考查的用法<select id="mod-usage" class="select" required>
+          ${usages.length>1?'<option value="">请选择用法</option>':''}${usages.map(u=>`<option value="${esc(u.id)}">${esc(u.pos)} · ${esc(displayGloss(u) || u.id)}</option>`).join('')}</select></label>` : ''}
         <div class="form-group">
-          <label>例句译文</label>
+          <label id="mod-trans-label" for="mod-trans">例句译文</label>
           <input id="mod-trans" class="input" placeholder="选填">
         </div>
         <div style="display:flex;justify-content:flex-end;gap:10px">
@@ -3026,22 +3013,40 @@ function openAddContextModal(entrySource, entryId, lang, defaultTier = 0, onSave
     `,
     (body, close) => {
       body.querySelector("#mod-cancel").addEventListener("click", close);
+      const scope = body.querySelector('#mod-scope');
+      const trans = body.querySelector('#mod-trans');
+      const sentenceInput = body.querySelector('#mod-sentence');
+      const reading = () => targets.find(b=>b.id===scope?.value)?.study_mode === 'recognition';
+      function updateMode() {
+        const recognition = reading();
+        for (const group of body.querySelectorAll('[data-cloze-field]')) {
+          group.hidden = recognition;
+          group.querySelectorAll('input,select').forEach(input=>{input.disabled=recognition;});
+        }
+        body.querySelector('#mod-sentence-label').textContent = recognition ? '目标语完整例句 *' : '挖空例句（含 ___）*';
+        body.querySelector('#mod-trans-label').textContent = recognition ? '中文译文 *' : '例句译文';
+        sentenceInput.placeholder = recognition ? (isDe ? 'Wir warten hier.' : 'This is a full sentence.') : (isDe ? 'Gestern ___ er den Zug.' : 'The report ___ the previous findings.');
+        trans.required = recognition;
+      }
+      scope?.addEventListener('change', updateMode);
+      updateMode();
 
       body.querySelector("#mod-ctx-form").addEventListener("submit", async (e) => {
         e.preventDefault();
         const sentence = body.querySelector("#mod-sentence").value.trim().replace(/_{3,}/g, "___");
-        const blankAnswers = body
+        const recognition = reading();
+        const blankAnswers = recognition ? [] : body
           .querySelector("#mod-answers")
           .value.trim()
           .split("|")
           .map((s) => s.trim())
           .filter(Boolean);
-        if (!sentence || !blankAnswers.length) {
+        if (!sentence || (!recognition && !blankAnswers.length)) {
           showToast("例句和答案不能为空");
           return;
         }
         const slotCount = (sentence.match(/___/g) || []).length;
-        if (slotCount === 0) {
+        if (!recognition && slotCount === 0) {
           showToast("例句必须包含 ___ 挖空占位符");
           return;
         }
@@ -3050,20 +3055,18 @@ function openAddContextModal(entrySource, entryId, lang, defaultTier = 0, onSave
           return;
         }
         try {
-          await api.addContext(entrySource, entryId, {
-            book_id: body.querySelector('#mod-scope')?.value || null,
-            sentence,
+          await api.addContext(entrySource, entryId, {book_id: scope?.value || null, sentence,
+            translation_zh: trans.value.trim(),
+            ...(recognition ? {} : {
             target_form: blankAnswers.join(" ... "),
             blank_answers: blankAnswers,
             inflection_tier: Number(body.querySelector("#mod-tier").value || 0),
             tense_hint: body.querySelector("#mod-tense").value.trim() || null,
-            translation_zh: body.querySelector("#mod-trans").value.trim(),
-            collocation_hint: "",
-            valid_synonyms: [],
-            difficulty: 1,
+            usage_id: body.querySelector('#mod-usage')?.value || '',
+            }),
           });
           close();
-          showToast("新例句已加入轮换池");
+          showToast(recognition ? '完整例句已保存到认读册' : '新例句已加入轮换池');
           if (onSaved) onSaved();
         } catch (err) {
           showToast(err.message);
@@ -3086,12 +3089,10 @@ async function renderSettings() {
   const seq = setActiveNav("settings");
   const vp = document.getElementById("viewport");
   try {
-    const [s, audioStatus] = await Promise.all([api.getSettings(), api.getAudioStatus().catch(() => null)]);
+    const [s, audioStatus] = await Promise.all([api.getSettings(), api.getAudioStatus()]);
     if (seq !== state.viewSeq) return;
     state.settings = s;
-    const audioMode = !audioStatus ? '暂时无法获取音频状态'
-      : audioStatus.config_error || audioStatus.invalid?.includes(state.currentLang) ? '配置有误，仅使用本地缓存'
-      : audioStatus.configured?.includes(state.currentLang) ? '已配置外部音频生成器' : '仅使用本地缓存';
+    sound.setStatus(audioStatus);
     const curTheme = normalizeTheme(s.theme);
 
     vp.innerHTML = `
@@ -3123,6 +3124,15 @@ async function renderSettings() {
             <input id="set-idle" class="input" type="number" min="5" max="300" value="${s.idle_timeout_sec}">
           </div>
           <div class="form-group">
+            <label for="set-quote-cat">封面语录随机范围</label>
+            <select id="set-quote-cat" class="select">
+              <option value="all" ${s.quote_category === "all" ? "selected" : ""}>全部随机</option>
+              <option value="revolutionary" ${s.quote_category === "revolutionary" ? "selected" : ""}>仅革命语录（含鲁迅）</option>
+              <option value="sla" ${s.quote_category === "sla" ? "selected" : ""}>仅科学学法与教育批判</option>
+            </select>
+            <div class="book-note">固定语录优先显示；可在扉页取消固定。</div>
+          </div>
+          <div class="form-group">
             <label>界面主题</label>
             <select id="set-theme" class="select">
               <option value="serika" ${curTheme === "serika" ? "selected" : ""}>Serika Dark（Monkeytype 碳灰暖金）</option>
@@ -3144,7 +3154,7 @@ async function renderSettings() {
           </label>
           <label class="checkbox-row">
             <input id="set-stage2" type="checkbox" ${s.auto_stage2_enabled ? "checked" : ""}>
-            <span>跨日独立答对后改用目标语提示，必要时可查看桥接释义。标为中文教学的英语 A1 词条使用中文晋级，其他缺目标语释义的词条暂停晋级。</span>
+            <span>跨日独立答对后改用目标语提示；此时可查看本书的桥接释义，按辅助回忆记录。仅桥接教学的词条继续用本书桥接语言，其他缺目标语释义的词条暂停晋级。</span>
           </label>
           <label class="checkbox-row">
             <input id="set-bare-cue" type="checkbox" ${s.bare_cue_enabled ? "checked" : ""}>
@@ -3165,9 +3175,9 @@ async function renderSettings() {
               </select>
             </div>
             <div class="form-group">
-              <label>当前语种 · 音频来源</label>
+              <label>本地音频缓存</label>
               <div style="font-family:var(--font-mono);font-size:13px;color:var(--sub);padding:9px 0">
-                ${audioMode}${audioStatus ? ` · 本机共缓存 ${Number(audioStatus.cached_files || 0)} 条` : ''}
+                已缓存 ${audioStatus.cached_files || 0} 条音频
               </div>
             </div>
           </div>
@@ -3198,6 +3208,7 @@ async function renderSettings() {
           body => { body.querySelector('pre').textContent = text; });
       } catch { showToast(`请在项目目录打开 ${audioGuide}`); }
     };
+
     const profiles = vp.querySelector('#profiles');
     bindProfiles(profiles).catch(err => { profiles.textContent = err.message; });
     setupRelearning();
@@ -3212,6 +3223,7 @@ async function renderSettings() {
         stage0_batch_size: document.getElementById("set-stage0-batch").valueAsNumber,
         desired_retention: Number(document.getElementById("set-retention").value) || 0.95,
         idle_timeout_sec: Number(document.getElementById("set-idle").value) || 15,
+        quote_category: document.getElementById("set-quote-cat").value,
         theme: document.getElementById("set-theme").value,
         german_ascii_grading: document.getElementById("set-de-ascii").checked,
         auto_easy_enabled: document.getElementById("set-auto-easy").checked,
@@ -3292,8 +3304,7 @@ function bindGlobalEvents() {
   document.addEventListener("keydown", (e) => {
     if (e.defaultPrevented || inComposition(e)) return;
 
-    const dlg = document.getElementById("app-modal");
-    if (dlg && dlg.open) return;
+    if (document.querySelector('dialog[open]')) return;
 
     if (state.view === 'placement') {
       if (e.ctrlKey || e.metaKey) return;
@@ -3367,9 +3378,9 @@ function bindGlobalEvents() {
       (tag === "SELECT" && !activeEl.disabled);
     const onInteractiveBtn = tag === "BUTTON" || tag === "A";
 
-    if (state.view === "cover" && isEnterKey(e) && !inField && !onInteractiveBtn) {
+    if (state.view === "cover" && isEnterKey(e) && !inField && !onInteractiveBtn && tag !== 'SUMMARY') {
       e.preventDefault();
-      document.getElementById('btn-start-study')?.click();
+      if (!e.repeat) document.getElementById('btn-start-study')?.click();
       return;
     }
 
@@ -3498,7 +3509,8 @@ function bindGlobalEvents() {
 }
 
 async function init() {
-  sound.onError = (msg) => showToast(msg, 5000);
+  sound.onError = (msg) => showToast(msg);
+  sound.initReadingControls();
   try {
     state.settings = await api.getSettings();
     sound.muted = state.settings.muted;

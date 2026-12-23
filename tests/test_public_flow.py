@@ -26,8 +26,8 @@ def test_empty_install_import_recall_restart(tmp_path, monkeypatch):
                        translation_zh='找到那个虚构物件。', inflection_tier=0)])])
     with open_app() as client:
         cover = client.get('/api/cover?lang=en').raise_for_status().json()
-        assert cover['all_total_entries'] == 0 and cover['quote'] is None
-        assert client.get('/api/quote/next').json() == {'quote': None}
+        assert cover['all_total_entries'] == 0 and cover['quote']['id'] == 'q_fallback'
+        assert client.get('/api/quote/next').json()['quote']['id'] == 'q_fallback'
         assert 'data/audio.json' in client.get('/api/audio/guide').raise_for_status().json()['text']
         assert client.get('/api/session/next?lang=en').json()['status'] == 'done'
         payload = dict(default_lang='en', vbook=base64.b64encode(book).decode('ascii'))

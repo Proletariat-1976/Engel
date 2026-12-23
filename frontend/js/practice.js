@@ -1,5 +1,5 @@
 import { api } from './api.js';
-import { esc } from './catalog.js';
+import { displayGloss, displayTranslation, esc } from './catalog.js';
 import { readingNotes } from './lexicon.js';
 import { sound } from './audio.js';
 import { answerReady, bindAnswerInput, inComposition } from './answer-input.js';
@@ -16,7 +16,7 @@ export async function practiceView({lang, bookId, exit, isCurrent, autoSizeInput
     l2:['语境回忆', `看${language}释义，有例句时填空。`],
     bare:['撤例句回忆', '只看释义，写出指定词或短语。'],
     zh:['桥接释义', '看词书提供的译义想表达，有例句时填空。'],
-    forms:lang==='de' ? ['形态专项','练习名词冠词、复数或动词主干。'] : ['不规则变化','看动词原形，写出过去式和过去分词。'],
+    forms:lang==='de' ? ['形态专项','练习动词主干。'] : ['不规则变化','看动词原形，写出过去式和过去分词。'],
   };
   let config = {lang, book_id:bookId, scope:'studied', count:10, mode:'l2'};
   let batch, index, correct, revealed, books;
@@ -54,7 +54,8 @@ export async function practiceView({lang, bookId, exit, isCurrent, autoSizeInput
           ${Object.entries(modes).map(([key,[title,desc]])=>`<label><input type="radio" name="mode" value="${key}" ${config.mode===key?'checked':''}>
             <span>${title}<small>${desc}</small></span></label>`).join('')}
         </div></fieldset>
-        ${lang==='en' ? '<div class="book-note">语境回忆和撤例句回忆使用英文释义，标为中文教学的 A1 词条使用中文释义。</div>' : ''}
+        ${lang==='en' ? '<div class="book-note">语境回忆和撤例句回忆使用英文释义，标为中文教学的 A1 词条使用中文释义。</div>' :
+          lang==='de' ? '<div class="book-note">仅桥接教学的词条在语境回忆和撤例句回忆中也使用词书提供的译义。</div>' : ''}
         <div class="practice-choices">
           <label>词书<select name="book_id" class="select"><option value="">当前勾选的词书</option>
             ${books.map(b=>`<option value="${esc(b.id)}" ${config.book_id===b.id?'selected':''}>${esc(b.title)}${b.level?' · '+esc(b.level):''}${b.enabled?'':'（未勾选）'}</option>`).join('')}
@@ -228,19 +229,21 @@ export async function practiceView({lang, bookId, exit, isCurrent, autoSizeInput
     stopAudio();
     const exact=r.verdict==='exact', last=index+1===batch.questions.length;
     const verb=config.mode==='forms' && lang==='en';
+    const gloss=displayGloss(r), glossL2=r.gloss_l2?.trim(), translation=displayTranslation(r);
     q('form').outerHTML=`<section class="reveal-note" aria-live="polite">
       <div class="crumb-accent">${verb && r.verdict==='miss'?'词形有误':esc(r.title)}</div>
-      ${verb?verbPanel(batch.questions[index],r,answers):`<div class="lex-head"><h2>${esc(r.headword)}</h2><span>${esc(r.ipa)}　${r.pos ? esc(r.pos)+' · ' : ''}${esc(r.gloss_zh)}</span></div>`}
+      ${verb?verbPanel(batch.questions[index],r,answers):`<div class="lex-head"><h2>${esc(r.headword)}</h2><span>${esc(r.ipa)}　${[r.pos,gloss].filter(Boolean).map(esc).join(' · ')}</span></div>`}
       <div class="stage-footer-left">
         <button class="audio-btn" data-say-word>单词 <kbd>5</kbd></button>
         ${r.sentence?'<button class="audio-btn" data-say-line>整句 <kbd>6</kbd></button>':''}
         <button class="audio-btn" data-say-slow>0.8× 慢放 <kbd>7</kbd></button>
       </div>
-      ${r.gloss_l2?`<div class="gloss-l2">${esc(r.gloss_l2)}</div>`:''}
+      ${glossL2 && (verb || glossL2 !== gloss)?`<div class="gloss-l2">${esc(glossL2)}</div>`:''}
       ${!verb && r.expected.join(' ')!==r.headword ? `<div>目标答案　${esc(r.expected.join('　/　'))}</div>`:''}
       ${!verb && !exact && answers.some(Boolean) ? `<div class="book-note">你的输入　${esc(answers.join('　/　'))}</div>`:''}
       ${!verb && r.detail?`<div>${esc(r.detail)}</div>`:''}
-      ${r.sentence?`<div class="reveal-line">${esc(r.sentence)}</div><div class="book-note">${esc(r.translation)}</div>`:''}
+      ${r.sentence?`<div class="reveal-line">${esc(r.sentence)}</div>`:''}
+      ${r.sentence && translation?`<div class="book-note">${esc(translation)}</div>`:''}
       ${readingNotes(r)}
       <div class="stage-footer"><span class="book-note">本题未写入学习记录</span>
         <button class="btn btn-primary" data-continue>${last?'结束本轮':'下一题'} <kbd>Enter</kbd></button></div></section>`;

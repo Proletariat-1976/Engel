@@ -208,7 +208,7 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
     const run_id = run.id;
     const feedback = item?.feedback, mustRetype = feedback?.verdict === 'form_slip';
     const controls = `<button class="text-btn" data-pause>暂停 <kbd>Esc</kbd></button>
-      ${feedback?'':'<button class="text-btn" data-finish>提前结算</button>'}`;
+      <button class="text-btn" data-finish ${feedback?'disabled':''}>提前结算</button>`;
     root.innerHTML = header(`${modes[run.mode]}　·　已完成 ${run.count} / ${run.limit}`,controls) +
       `<progress max="${run.limit}" value="${run.count}" aria-label="本场进度"></progress>`;
     q('[data-pause]').onclick=()=>action('pause',{run_id});
@@ -261,7 +261,7 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
       q('[data-dispute]').onclick=()=>action('dispute',current);
       const next = q('#placement-confirm');
       next.onclick=()=>action('confirm',current);
-      if (!mustRetype) { next.focus(); return; }
+      if (!mustRetype) { next.focus({preventScroll:true}); return; }
       const finishRetype = () => {
         q('.placement-retype').remove();
         next.disabled=false;
@@ -328,7 +328,7 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
       b.onmousedown=e=>e.preventDefault();
       b.onclick=()=>insertAtCursor(active,b.dataset.char);
     });
-    active.focus();
+    active.focus({preventScroll:!!feedback});
     if (feedback) return;
     const listen = q('[data-listen]');
     listen.onmousedown=e=>e.preventDefault();

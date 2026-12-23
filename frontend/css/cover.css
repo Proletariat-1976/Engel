@@ -1,0 +1,154 @@
+/* Renamed, offline subsets. Copyright and licenses: EngelByline-OFL.txt, EngelFolio-OFL.txt. */
+@font-face { font-family:'Engel Byline'; src:url('EngelByline.woff2') format('woff2'); font-display:swap }
+@font-face { font-family:'Engel Folio'; src:url('EngelFolio.woff2') format('woff2'); font-display:swap }
+body[data-view=cover] .viewport { padding-block:0 }
+@media(min-width:1001px) {
+  body[data-view=cover] .topbar { display:grid; grid-template-columns:1fr auto 1fr }
+  body[data-view=cover] .reader-tools { justify-self:end }
+}
+.frontispiece {
+  --song:'Engel Folio','Source Han Serif SC','Noto Serif SC','Songti SC','STSong','SimSun',serif;
+  --roman:Georgia,'Times New Roman',var(--font-serif);
+  display:grid; grid-template-columns:46% 54%; align-items:center;
+  width:95%; margin:auto; padding:clamp(26px,5vh,72px) 0; overflow-wrap:anywhere;
+  font-size:clamp(15px,1.16vw,19px);
+}
+.frontispiece .text-btn { font-size:inherit; padding:.2em 0; color:inherit }
+.frontispiece .text-btn:hover:not(:disabled),#cover-profile:hover { color:var(--main) }
+.volume,.leaf { min-width:0; container-type:inline-size }
+.volume { padding-right:15%; border-right:1px solid var(--rule) }
+.leaf { padding-left:14% }
+.cover-row,.cover-foot,.volume-actions,.cover-extras,.quote-footer,.kicker { display:flex; align-items:center; gap:.7em; flex-wrap:wrap }
+.cover-row,.quote-footer { justify-content:space-between }
+.kicker { gap:1em; font-size:.83em; color:var(--main); letter-spacing:.11em; text-transform:uppercase }
+.kicker::before { content:''; width:2.6em; border-top:1px solid }
+.kicker i { color:var(--muted); font:normal 1.1em Georgia,serif }
+.volume [data-choose-books] { color:var(--pine); font:.9em var(--font-sans); white-space:nowrap }
+.volume .cover-row [data-choose-books]::after,.volume summary::after {
+  content:''; display:inline-block; width:.43em; height:.43em; margin-left:.7em;
+  border:solid currentColor; border-width:0 1px 1px 0; transform:translateY(-.15em) rotate(45deg);
+}
+.volume h1 { display:flex; align-items:baseline; flex-wrap:wrap; gap:0 .36em; margin:.23em 0 .42em;
+  font:normal clamp(48px,5.25vw,84px)/1.18 Georgia,'Times New Roman',var(--song); letter-spacing:-.035em; font-variant-numeric:lining-nums }
+.volume h1 i { color:var(--main); font:normal .67em/1 'Times New Roman',serif; align-self:center }
+.volume h1.named { font:600 clamp(28px,2.6vw,44px)/1.45 var(--song); letter-spacing:.015em; margin:.55em 0 .75em }
+.volume h1.lengthy { font-size:clamp(22px,2vw,32px) }
+.volume h1.lengthy i { display:none }
+.volume h1 span { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.volume h1.lengthy span { flex-basis:100% }
+.volume h1 small,.volume h1 button { font:normal 15px var(--font-sans); color:var(--pine); margin-left:.5em; letter-spacing:normal }
+.volume h1 button { margin:0; text-decoration:underline; text-underline-offset:4px }
+.volume .daily { display:block; margin:0; border-top:1px solid var(--rule); padding-top:1.22em; font-size:1em; color:var(--muted) }
+.volume h2 { margin:0; font:600 1.16em/1.5 var(--song); color:var(--text); letter-spacing:.08em }
+.volume .daily button,.cover-extras,.reading-progress { font-size:.88em; color:var(--muted) }
+.plan-stats { display:grid; grid-template-columns:1fr 1fr; margin:1.2em 0 1.1em }
+.plan-stats>div { display:flex; flex-wrap:wrap; align-items:center; column-gap:1em }
+.plan-stats>div+div { padding-left:12%; border-left:1px solid var(--rule) }
+.plan-stats span { font:1.2em/1 Georgia,serif; white-space:nowrap }
+.plan-stats i { font-style:normal; margin:0 .48em }
+.plan-stats small { font-size:.78em; color:var(--sub) }
+.volume .plan-stats b { font:normal 2.2em/.95 Georgia,serif; color:var(--text) }
+.volume summary { list-style:none; cursor:pointer; color:var(--pine); width:fit-content; font-size:.93em }
+.volume details[open] summary::after { transform:rotate(225deg) }
+.plan-detail,.volume .plan-note { font-size:.88em; margin-top:.7em; line-height:1.85 }
+.plan-detail { border-left:2px solid var(--rule); padding-left:1em }
+.volume-actions { margin:1.9em 0 1.22em; gap:2em; color:var(--pine) }
+.volume-actions .btn { padding:.76em 1.5em; font-size:inherit; border-radius:4px; letter-spacing:.04em; gap:1.3em }
+.volume-actions kbd { font:normal .8em Georgia,serif; opacity:.92; border:0; background:none; padding:0 }
+.cover-extras { gap:.4em 1.5em }
+.reading-progress { margin-top:clamp(2em,5.3vh,4em) }
+.reading-progress span { font-variant-numeric:tabular-nums; word-spacing:.4em }
+.reading-progress b { color:var(--text); font-weight:500 }
+.reading-progress progress { width:100%; height:3px; display:block; margin:.8em 0; border:0; accent-color:var(--pine) }
+.reading-progress progress::-webkit-progress-bar { background:var(--rule) }
+.reading-progress progress::-webkit-progress-value { background:var(--pine) }
+.reading-progress small { font-size:.92em }
+.cover-foot { padding:.95em 0 1.3em; font-size:.8rem; color:var(--muted); border-top:1px solid var(--rule) }
+#cover-profile { display:block; padding-left:0; font-size:inherit; color:var(--pine); max-width:70%; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+
+.leaf blockquote,.leaf p { margin:0 }
+.engraving { position:relative; width:min(100%,66vh); margin:0 auto clamp(18px,3.65vh,42px); aspect-ratio:2 }
+.engraving img { display:block; width:100%; height:auto; mask-image:linear-gradient(90deg,transparent,#000 5% 95%,transparent),linear-gradient(transparent,#000 1.2% 94%,transparent); mask-composite:intersect }
+html:not([data-theme=paper]) .engraving img { filter:brightness(.83) saturate(.95) }
+.engraving button { position:absolute; inset:0; outline-offset:-3px }
+.engraving button:not(:only-of-type) { right:45% }
+.engraving button+button:not(:only-of-type) { left:55%; right:0 }
+.quote-text { font:clamp(19px,4.45cqw,27px)/1.76 var(--song); text-wrap:balance; line-break:strict }
+.quote-text span,.quote-source cite span { white-space:nowrap }
+.illustrated.brief .quote-text { font-size:clamp(23px,5.4cqw,34px) }
+.illustrated.dense .quote-text { font-size:clamp(18px,3.86cqw,22px); line-height:1.74; text-wrap:pretty }
+.illustrated.dense .engraving { width:min(100%,56vh); margin-bottom:1.2em }
+.quote-mark { margin:0 0 .24em -.04em; color:var(--main); font:7em/.85 Georgia,serif; height:.46em }
+.typeset .quote-text:lang(en) { font:clamp(24px,5.5cqw,36px)/1.52 var(--roman); letter-spacing:-.015em; text-wrap:pretty }
+.typeset .quote-text.long { font-size:clamp(19px,4.1cqw,26px); line-height:1.62 }
+.leaf .quote-translation { margin-top:1.1em; color:var(--muted); font:.93em/1.85 var(--translation) }
+.quote-source { position:relative; margin-top:1.3em; padding-left:3em; color:var(--pine) }
+.quote-source::before { content:''; position:absolute; top:.95em; left:0; width:2em; border-top:1px solid var(--main) }
+.byline { font:normal clamp(20px,1.55vw,25px)/1.42 'Engel Byline','STKaiti','KaiTi',serif; letter-spacing:.075em }
+.byline .text-btn { display:inline; font:inherit; letter-spacing:inherit; padding:0 }
+.byline button:is(:hover,:focus-visible) { text-decoration:underline; text-underline-offset:.28em; text-decoration-thickness:1px }
+.quote-source cite { display:block; font:normal clamp(14px,.95em,18px)/1.65 var(--song); margin:.27em 0 0; color:var(--muted); text-wrap:pretty }
+.quote-source:lang(en) .byline { font:1.07em/1.6 var(--roman); letter-spacing:normal }
+.quote-source:lang(en) cite { font:italic 1em/1.62 var(--roman) }
+.quote-footer { margin-top:2.1em; border-top:1px solid var(--rule); padding-top:1.1em; font-size:.88em; color:var(--muted) }
+.quote-actions,.quote-filters { display:flex; align-items:center; gap:.45em .9em; flex-wrap:wrap }
+.quote-footer .text-btn { color:var(--pine); white-space:nowrap }
+.quote-footer [hidden] { display:none }
+.quote-footer select { max-width:100%; font-size:inherit; color:inherit }
+.quote-directory p { margin:0 0 .8em; color:var(--muted); font-size:.9em }
+.quote-filters { margin-bottom:.9em }
+.quote-filters label { display:flex; align-items:center; gap:.45em; max-width:100% }
+.quote-filters select { min-width:0 }
+.quote-list { list-style:none; max-height:48vh; margin:0; padding:0; overflow:auto; overscroll-behavior:contain }
+.quote-list li { border-top:1px solid var(--rule) }
+.quote-list button { display:grid; gap:.35em; width:100%; text-align:start; border:0; border-radius:0; background:transparent; color:inherit; padding:.8em .45em; cursor:pointer; overflow-wrap:anywhere }
+.quote-list button:focus-visible { outline-offset:-2px }
+.quote-list button:hover,.quote-list button[aria-current=true] { background:var(--surface) }
+.quote-list-byline { font-weight:600; color:var(--pine) }
+.quote-list-text { font-family:var(--font-serif); line-height:1.55 }
+.quote-list-detail { color:var(--muted); font-size:.9em }
+@container (max-width:410px) {
+  .plan-stats>div { column-gap:.55em }
+  .plan-stats>div+div { padding-left:8% }
+  .plan-stats span { font-size:1.1em }
+  .plan-stats i { margin:0 .3em }
+  .volume .plan-stats b { font-size:1.85em }
+  .volume-actions { gap:1.3em }
+  .volume-actions .btn { padding:.7em 1em }
+  .cover-extras { gap:.4em 1em }
+  .kicker { gap:.65em }
+  .kicker::before { width:1.65em }
+}
+@media(max-width:1080px) {
+  .frontispiece { width:98%; grid-template-columns:48% 52% }
+  .volume { padding-right:9% }
+  .leaf { padding-left:9% }
+}
+@media(max-width:720px) {
+  .frontispiece { display:block; width:96%; max-width:500px; padding:2em 0 }
+  .volume { padding:0; border:none }
+  .leaf { padding:2em 0 0; margin-top:2em; border-top:1px solid var(--rule) }
+  .volume-actions { margin:1.4em 0 1em }
+  .reading-progress { margin-top:2em }
+  .quote-source { margin-top:1em; padding-left:2.35em }
+  .quote-source::before { width:1.5em }
+}
+@media(min-width:721px) and (max-height:710px) {
+  .frontispiece { padding:1.2em 0 }
+  .volume h1 { font-size:3em; margin:.2em 0 .4em }
+  .volume h1.named { font-size:1.8em }
+  .volume h1.lengthy { font-size:1.45em }
+  .volume .daily { padding-top:.85em }
+  .plan-stats { margin:.82em 0 }
+  .volume-actions { margin:1.15em 0 .85em }
+  .reading-progress { margin-top:1.6em }
+  .engraving { width:min(100%,60vh); margin-bottom:1em }
+  .illustrated.dense .engraving { width:min(100%,48vh); margin-bottom:.85em }
+  .illustrated.dense .quote-text { font-size:17px; line-height:1.6 }
+  .quote-source { margin-top:.75em }
+  .quote-footer { margin-top:1.1em; padding-top:.75em }
+  .quote-mark { font-size:5em }
+  .leaf .typeset .quote-text { font-size:1.22em; line-height:1.5 }
+  .leaf .quote-translation { margin-top:.7em; line-height:1.65 }
+  .cover-foot { padding:.55em 0 }
+}

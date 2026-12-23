@@ -1,0 +1,55 @@
+.modal-dialog:has(.cover-scope) {
+  max-width: 560px;
+  max-height: 90vh;
+  border: 0;
+  border-radius: 2px;
+  overscroll-behavior: contain;
+}
+.modal-dialog:has(.cover-scope)::backdrop { backdrop-filter: blur(4px); }
+.modal-box:has(.cover-scope) { padding: clamp(1rem, 5vw, 38px); }
+.modal-box:has(.cover-scope) h3 { font-size: 1.45rem; }
+.cover-scope { font-size: .9rem; }
+.cover-scope p, .cover-scope output, .scope-books small, .scope-books em {
+  color: var(--muted);
+  font: normal .82rem/1.6 var(--font-sans);
+}
+.cover-scope p { margin: 0 0 1.15rem; }
+.scope-books {
+  overflow-y: auto;
+  max-height: max(8rem, 90vh - 17rem);
+  overscroll-behavior: contain;
+  border-block: 1px solid var(--rule);
+}
+.scope-books:empty { display: none; }
+.scope-books label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: .8rem;
+  align-items: center;
+  padding: .78rem 0;
+  cursor: pointer;
+}
+.scope-books label + label { border-top: 1px solid var(--rule); }
+.scope-books label:has(:disabled) { cursor: default; color: var(--muted); }
+.scope-books label:has(:checked) b, .scope-books label:hover:has(:enabled) b { color: var(--pine); }
+.scope-books input { margin: 0; width: 18px; height: 18px; accent-color: var(--pine); }
+.scope-books label:focus-within { outline: 2px solid var(--pine); outline-offset: -2px; }
+.scope-books b { font-weight: 600; overflow-wrap: anywhere; }
+.scope-books small { display: block; margin-top: .15rem; }
+.scope-books em { font-variant-numeric: tabular-nums; }
+.cover-scope footer { display: flex; align-items: center; flex-wrap: wrap; gap: .8rem; margin-top: 1.2rem; }
+.cover-scope output { margin-right: auto; }
+.cover-scope button { font-size: .84rem; }
+.cover-scope [data-apply-scope] {
+  border: 0;
+  border-radius: 2px;
+  background: var(--pine);
+  color: var(--bg);
+  padding: .6rem .85rem;
+  cursor: pointer;
+}
+.cover-scope [data-apply-scope]:disabled { opacity: .55; cursor: default; }
+@media (max-width: 390px) {
+  .cover-scope output { flex-basis: 100%; }
+  .cover-scope footer { justify-content: space-between; }
+}

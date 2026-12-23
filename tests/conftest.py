@@ -41,7 +41,9 @@ def tiny_seeds(private_storage):
         gender='der', lemma='Tisch', plural='die Tische')
     add('de_fixture_b', 'die Straße', '街道', ['Dort ist ___.'],
         gender='die', lemma='Straße', plural='die Straßen')
-    add('de_fixture_c', 'nehmen', '拿', ['Wir ___ das.'])
+    add('de_fixture_c', 'nehmen', '拿', ['Wir ___ das.'],
+        verb_class='strong', infinitive='nehmen', pres_3sg='nimmt',
+        praeteritum='nahm', partizip_ii='genommen', perfekt_aux='hat', separable=False)
     add('de_test', 'heute', '今天', ['Es regnet ___.'])
     add('en_fixture_a', 'bear', '承受', ['I can ___ it.'])
     add('en_fixture_b', 'optimistic', '乐观的', ['I am ___.', 'Stay ___.'])

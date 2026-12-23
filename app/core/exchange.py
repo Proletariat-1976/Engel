@@ -149,7 +149,7 @@ def _sense(raw: dict, lang: str, seen: set[str]) -> dict:
     # Keep the generic extension privacy filter intact everywhere else.
     extra = raw.get('extra_fields')
     if isinstance(extra, dict):
-        for field in ('usages', 'spelling_variants', 'false_friends'):
+        for field in ('usages', 'spelling_variants', 'usage_spellings', 'false_friends'):
             if field in extra:
                 item['extra_fields'][field] = extra[field]  # validated below
     if not isinstance(item.get('contexts', []), list):

@@ -11,6 +11,7 @@ from contextlib import contextmanager, nullcontext
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from app.core.catalog import entry_gloss
 from app.core.exchange import MAX_BOOK_BYTES, decode_book_full, encode_book, encode_txt
 from app.core.importer import build_ai_batch_prompt
 from app.plugins.registry import registry
@@ -25,6 +26,8 @@ class ImportPreviewReq(BaseModel):
     domain: str = ''
     level: str = ''
     vbook: str | None = None
+    revise_fields: bool = False
+    prefer_package_target: bool = False
 
 
 class ImportCommitReq(ImportPreviewReq):
@@ -89,8 +92,12 @@ def _input(req: ImportPreviewReq) -> dict:
             raise ValueError('词书语种与当前语种不符，请切换后再导入')
     else:
         _limit_text(req.raw_text, MAX_BOOK_BYTES)
-    return dict(raw_text=req.raw_text, default_lang=req.default_lang, book_id=req.book_id,
-                domain=req.domain, level=req.level, decoded=decoded)
+    book_id = req.book_id
+    if req.prefer_package_target and decoded and decoded[0].get('study_mode') == 'recognition':
+        book_id = None
+    return dict(raw_text=req.raw_text, default_lang=req.default_lang, book_id=book_id,
+                domain=req.domain, level=req.level, decoded=decoded,
+                **({'revise_fields': True} if req.revise_fields else {}))
 
 
 def _filename(title: str, extension: str) -> str:
@@ -103,13 +110,21 @@ def _filename(title: str, extension: str) -> str:
 
 def _completion_prompt(meta: dict, entries: list[dict]) -> dict:
     lines = []
+    mode = meta.get('study_mode', 'recall')
     for entry in entries:
+        gloss = entry_gloss(entry, mode)
         examples = entry.get('contexts') or []
-        if (entry.get('gloss_zh') or '').strip() and (meta.get('study_mode') == 'recognition' or any((c.get('sentence') or '').strip(' _\r\n\t') for c in examples)):
+        if gloss and (mode == 'recognition' or any((c.get('sentence') or '').strip(' _\r\n\t') for c in examples)):
             continue
         # Only the fields needed to disambiguate a sense leave the local editor
         # when the user elects to copy this prompt. No book, author or history.
         row = {k: entry.get(k) or '' for k in ('lang', 'headword', 'sense_uid', 'pos', 'gloss_zh')}
+        extra = entry.get('extra_fields') or {}
+        if mode == 'recall' and extra.get('bridge_lang') == 'en':
+            row['extra_fields'] = {'bridge_lang': 'en', 'gloss_en': extra.get('gloss_en', '')}
+            if extra.get('gloss_policy') == 'bridge_only':
+                row['extra_fields']['gloss_policy'] = 'bridge_only'
+                row['cefr_level'] = entry.get('cefr_level') or ''
         lines.append(json.dumps(row))
     prompt = build_ai_batch_prompt(meta['lang'], '\n'.join(lines), completion=True) if lines else ''
     return {'prompt': prompt, 'count': len(lines)}

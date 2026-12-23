@@ -40,7 +40,7 @@ def test_english_preposition_and_irregular_verb():
 def test_german_strong_verb_and_prefix():
     plugin = registry.get('de')
     verb = EntryItem(id='v', lang='de', headword='nehmen', morphology=dict(
-        verb_class='strong', infinitive='nehmen', pres_3sg='nimmt', praeteritum='nahm', partizip_ii='genommen'))
+        verb_class='strong', infinitive='nehmen', pres_3sg='nimmt', praeteritum='nahm', partizip_ii='genommen', perfekt_aux='hat'))
     ctx = ContextItem(id='past', entry_id='v', sentence='Er ___ es.', inflection_tier=2,
                       target_form='nahm', blank_answers=['nahm'])
     assert plugin.supports_form_drill(verb)
@@ -50,7 +50,7 @@ def test_german_strong_verb_and_prefix():
     assert grade(verb, ctx, 'nehmen').verdict == 'form_slip'
     compound = EntryItem(id='m', lang='de', headword='mitnehmen', morphology=dict(
         verb_class='strong', infinitive='mitnehmen', prefix='mit', pres_3sg='nimmt mit',
-        praeteritum='nahm mit', partizip_ii='mitgenommen'))
+        praeteritum='nahm mit', partizip_ii='mitgenommen', perfekt_aux='hat'))
     preview = plugin.build_stage0_preview(compound, root_entry=verb)
     assert preview['principal_parts'] == ['nimmt mit', 'nahm mit', 'hat mitgenommen']
     assert preview['root_family']['headword'] == 'nehmen'
