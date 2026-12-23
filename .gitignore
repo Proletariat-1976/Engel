@@ -11,6 +11,7 @@
 *.sqlite*
 *.log
 *.vbook
+!wordbooks/*.vbook
 *.vprofile
 /demo/
 /output/
