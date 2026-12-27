@@ -4,7 +4,9 @@ import { AntiIdleTimer } from "./timer.js";
 import { displayGloss, displayTranslation, esc, bindBatch, openBookTools, openDictionaries } from "./catalog.js";
 import { coverMarkup, bindEpigraph, planBreakdown } from './cover.js';
 import { openCoverScope } from './cover-scope.js';
-import { bindComparisons, readingNotes } from './lexicon.js';
+import { bindComparisons, formHint, readingNotes } from './lexicon.js';
+import { bindRootLinks, rootBrowser } from './roots.js';
+import { bindLookup, closeLookup } from './lookup.js';
 import { bindPager, bindRemoval, bindIndex } from './library.js';
 import { practiceView } from './practice.js';
 import { placementView, bindRelearning } from './placement.js';
@@ -17,6 +19,7 @@ import { applyTypography, bindTypography, typographyFields } from './typography.
 // ---------------------------------------------------------------------------
 
 const state = {
+  version: null,
   view: "cover",
   viewSeq: 0,
   studyReqSeq: 0,
@@ -138,6 +141,7 @@ function applyTheme(theme) {
 }
 
 function setActiveNav(view) {
+  closeLookup();
   sound.cancelReadings();
   if (state.view === 'practice' || state.view === 'placement') {
     if (view === 'study') sound.stopSpeech();
@@ -160,6 +164,7 @@ function setActiveNav(view) {
 }
 
 function openModal(title, htmlContent, bindFn) {
+  closeLookup();
   const dlg = document.getElementById("app-modal");
   document.getElementById("modal-title").textContent = title;
   const body = document.getElementById("modal-body");
@@ -285,6 +290,7 @@ async function switchLanguageWorkspace(langCode) {
   else if (state.view === "study") await startStudy(false);
   else if (state.view === "capture") renderCapture();
   else if (state.view === "library") await renderLibrary();
+  else if (state.view === "roots") await renderRoots();
   // On Settings view, keep unsaved form edits intact; current_lang is already persisted!
 }
 
@@ -487,6 +493,7 @@ async function renderCover() {
   const vp = document.getElementById("viewport");
   try {
     const data = await api.getCover(reqLang);
+    state.version = data.version;
     if (seq !== state.viewSeq || reqLang !== state.currentLang) return;
     sound.setStatus(data.audio_status);
     if (data.plugins?.length) {
@@ -536,9 +543,9 @@ async function renderCover() {
 // View 2: Focus Study Stage
 // ---------------------------------------------------------------------------
 
-function renderPractice(bookId = '') {
+function renderPractice(bookId = '', rootId = '') {
   const seq = setActiveNav('practice');
-  practiceView({ lang:state.currentLang, bookId, exit:renderCover, isCurrent:()=>state.viewSeq===seq,
+  practiceView({ lang:state.currentLang, bookId, rootId, exit:renderCover, isCurrent:()=>state.viewSeq===seq,
     autoSizeInput, insertAtCursor, showToast });
 }
 
@@ -688,6 +695,7 @@ function renderRecognition() {
       ${sound.voicePicker(cue.lang)}
       ${cue.flipped ? `<div id="recognition-reveal" aria-live="polite">
         <p class="recognition-gloss">${esc(r.gloss_zh)}</p>
+        <div data-recognition-roots></div>
         ${r.gloss_l2 ? `<p>${esc(r.gloss_l2)}</p>` : ''}
         ${r.etymology_note ? `<p>${esc(r.etymology_note)}</p>` : ''}
         ${Array.isArray(r.collocations) && r.collocations.length ? `<p>${r.collocations.filter(x=>typeof x==='string').map(esc).join(' · ')}</p>` : ''}
@@ -706,6 +714,10 @@ function renderRecognition() {
   </div>`;
   bindStudyFilter(vp);
   bindRecognitionOverride(vp,last);
+  const notes = vp.querySelector('[data-recognition-roots]');
+  if (notes) api.entryRelations(cue.entry_source,cue.entry_id).then(({root_data})=>{
+    if (notes.isConnected) notes.innerHTML = readingNotes({root_data});
+  }).catch(()=>{ if (notes.isConnected) notes.textContent='词根暂时无法读取'; });
   sound.bindRead(vp.querySelector('#btn-audio-clue'),cue.lang,r.headword,'word');
   sound.bufferReadings();
   vp.querySelector('#recognition-flip')?.addEventListener('click',()=>recognitionAction('flip'));
@@ -1073,16 +1085,12 @@ function renderActiveBody() {
     }
     sentenceHtml += esc(parts[cue.blank_count] || "");
 
-    const subNotes = [
-      cue.tense_hint || null,
-      totalSlots > 1 ? `共 ${totalSlots} 词 · 空格跳下一空` : null,
-    ].filter(Boolean);
-
     mainStageHtml = `
       <div class="cue-header${parts.some(part => part.trim()) ? ' cue-context' : ''}">
         ${cue.gloss_bridge || cue.gloss_zh ? `<div class="cue-meaning">${esc(cue.gloss_bridge || cue.gloss_zh)}</div>` : ""}
         ${cue.gloss_l2 ? `<div class="gloss-l2">${esc(cue.gloss_l2)}</div>` : ""}
-        ${subNotes.length ? `<div class="cue-subhint">${subNotes.map(esc).join(" · ")}</div>` : ""}
+        ${formHint(cue.tense_hint)}
+        ${totalSlots > 1 ? `<div class="cue-subhint">共 ${totalSlots} 词 · 空格跳下一空</div>` : ''}
       </div>
       <div class="cloze-sentence">${sentenceHtml}</div>
     `;
@@ -1650,7 +1658,7 @@ function renderFeedback(res) {
         ${r.sentence_filled ? `<div class="reveal-line">${renderHighlightedSentence(r)}</div>` : ""}
         ${translation ? `<div style="font-size:0.88rem;color:var(--sub)">${esc(translation)}</div>` : ""}
         ${r.etymology_note ? `<div style="font-size:0.84rem;color:var(--sub)">词源：${esc(r.etymology_note)}</div>` : ""}
-        ${readingNotes(r)}
+        ${readingNotes(r, g.verdict === 'miss')}
       </div>
     `;
   }
@@ -2607,7 +2615,8 @@ async function renderLibrary(manage = false) {
             <span>显示已封存</span>
           </label>
         </div>
-        <div class="toolbar-group"><button class="text-btn accent" id="lib-manage" aria-expanded="${manage}" aria-controls="book-shelf">管理词书</button>
+        <div class="toolbar-group"><button class="text-btn accent" id="lib-roots">词根族谱</button>
+          <button class="text-btn accent" id="lib-manage" aria-expanded="${manage}" aria-controls="book-shelf">管理词书</button>
           <button class="btn btn-sm" id="lib-personal" disabled>个人词本</button></div>
       </div>
       <aside ${manage ? '' : 'hidden'} id="book-shelf" class="book-shelf">正在读取词书…</aside>
@@ -2632,6 +2641,7 @@ async function renderLibrary(manage = false) {
   `;
 
   const searchEl = document.getElementById("lib-search");
+  vp.querySelector('#lib-roots').onclick = renderRoots;
   const shelf = vp.querySelector('#book-shelf');
   vp.querySelector('#lib-manage').onclick = e=>{
     shelf.hidden = !shelf.hidden;
@@ -2687,6 +2697,12 @@ async function renderLibrary(manage = false) {
   });
 
   await refreshLibraryList(seq);
+}
+
+async function renderRoots() {
+  setActiveNav('roots');
+  document.querySelector('[data-nav="library"]').classList.add('active');
+  await rootBrowser(document.getElementById('viewport'), state.currentLang, () => renderLibrary());
 }
 
 let libReqSeq = 0;
@@ -3089,7 +3105,9 @@ async function renderSettings() {
   const seq = setActiveNav("settings");
   const vp = document.getElementById("viewport");
   try {
-    const [s, audioStatus] = await Promise.all([api.getSettings(), api.getAudioStatus()]);
+    const [s, audioStatus, version] = await Promise.all([
+      api.getSettings(), api.getAudioStatus(), state.version || api.getVersion().catch(() => null),
+    ]);
     if (seq !== state.viewSeq) return;
     state.settings = s;
     sound.setStatus(audioStatus);
@@ -3098,7 +3116,9 @@ async function renderSettings() {
     vp.innerHTML = `
       <div class="page-wrap">
         <div class="page-head">
-          <h2>设置</h2>
+          <div class="settings-heading"><h2>设置</h2>
+            ${version ? `<span class="app-version">Engel v${esc(version)}</span>` : ''}
+          </div>
           <p>配置保存在当前本地学习档案中。</p>
         </div>
         <section id="profiles" class="sub-block">读取本地档案…</section>
@@ -3166,7 +3186,7 @@ async function renderSettings() {
           <span style="font-size:13.5px;font-weight:600;color:var(--text)">语音朗读与交互音效</span>
           <div class="form-grid">
             <div class="form-group">
-              <label>朗读语速</label>
+              <label for="set-audio-speed">朗读语速</label>
               <select id="set-audio-speed" class="select">
                 <option value="0.8" ${Number(s.audio_speed) === 0.8 ? "selected" : ""}>0.8× 慢速精听</option>
                 <option value="0.9" ${Number(s.audio_speed) === 0.9 ? "selected" : ""}>0.9× 稍慢</option>
@@ -3210,7 +3230,7 @@ async function renderSettings() {
     };
 
     const profiles = vp.querySelector('#profiles');
-    bindProfiles(profiles).catch(err => { profiles.textContent = err.message; });
+    bindProfiles(profiles, openModal).catch(err => { profiles.textContent = err.message; });
     setupRelearning();
     const readPlan = bindDailyPlan(vp.querySelector('#settings-form'));
     const readType = bindTypography(vp.querySelector('#settings-form'), s.typography);
@@ -3255,6 +3275,8 @@ async function renderSettings() {
 
 function bindGlobalEvents() {
   bindComparisons(openModal,sound,()=>state.currentLang,showToast);
+  bindRootLinks(openModal,()=>state.currentLang,showToast,id=>renderPractice('',id));
+  bindLookup(state,openModal,sound,showToast);
   document.querySelectorAll("[data-nav]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.nav;

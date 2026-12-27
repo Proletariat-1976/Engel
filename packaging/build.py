@@ -23,7 +23,10 @@ TOP = 'Engel'
 
 # No recursive project copy. Extend these lists when adding runtime files.
 PROJECT = '''
-app/__init__.py app/main.py app/paths.py
+app/__init__.py app/main.py app/paths.py app/startup_trace.py
+app/core/root_store.py app/core/lookup.py app/core/offline_translation.py
+frontend/js/lookup.js frontend/js/roots.js tools/install_translation.py
+docs/词根索引制备方案.md docs/离线翻译安装指南.md docs/语音安装指南.md
 app/api/__init__.py app/api/server.py app/api/catalog.py
 app/api/profiles.py app/core/profiles.py app/core/archive.py frontend/js/profiles.js
 app/api/placement.py app/core/placement.py app/core/placement_backup.py
@@ -149,8 +152,7 @@ def files():
     yield from interpreter_files()
     yield from dependencies()
     for rel in ('LICENSE', 'docs/批量制作词包指南.md', 'docs/外部音频生成器下载与导入教程.md'):
-        if (ROOT / rel).exists():
-            yield rel, checked(ROOT, rel).read_bytes()
+        yield rel, checked(ROOT, rel).read_bytes()
     for rel in PROJECT:
         data = checked(ROOT, rel).read_bytes()
         if rel.endswith('.py'):

@@ -2,6 +2,7 @@
 :root,.type-proof {
   --font-sans:var(--face-ui,"Segoe UI"),"Microsoft YaHei UI",system-ui,sans-serif;
   --font-serif:var(--face-body,"Gentium Plus"),"Gentium Plus",Cambria,serif;
+  --definition:var(--face-definition,"Segoe UI"),system-ui,sans-serif;
   --word-face:var(--face-head,"Gentium Plus"),"Gentium Plus",Cambria,serif;
   --translation:var(--face-chinese,"Microsoft YaHei UI"),"Microsoft YaHei",sans-serif;
   --book:var(--font-serif);
@@ -19,19 +20,33 @@
 .fine [value=arc]~.signature {--signature:url("engel-arc.svg")}
 .type-proof {font:var(--reader-size,17px)/1.5 var(--font-sans);border-block:1px solid var(--rule);padding:.85rem 0;overflow-wrap:anywhere}
 .type-proof b {font:var(--word-weight,400) 2em/1.1 var(--word-face)}
-.type-proof div:is([lang=en],[lang=de]) {font:1.2em/1.5 var(--font-serif)}
+.type-proof div:is([lang=en],[lang=de]):not(.gloss-l2) {font:1.2em/1.5 var(--font-serif)}
+.type-proof .gloss-l2 {font-size:1.05em}
 .type-proof [lang=zh-CN],.entry-gloss,.gloss-zh,.folio-translation,.lex-sheet .folio-sense h3 {font-family:var(--translation)}
 .type-setting [data-font-status]:empty {display:none}
 .type-setting .text-btn {font-size:.96rem}
 .type-setting .form-group {min-width:0}
 .type-setting .input,.type-setting select {width:100%}
+.font-picker {position:relative}
+.font-picker .input {padding-right:2rem}
+.font-picker::after {content:'▾';position:absolute;right:.65rem;top:50%;transform:translateY(-50%);pointer-events:none;color:var(--pine)}
+#font-families {position:absolute;z-index:10;top:calc(100% + 4px);width:max(100%,min(23rem,94vw));height:fit-content;
+  overflow-y:auto;overscroll-behavior:contain;padding:.24rem;background:var(--surface);color:var(--text);
+  border:1px solid var(--rule-strong);border-radius:.4rem;box-shadow:0 .35rem 1.2rem #0002}
+#font-families.above {top:auto;bottom:calc(100% + 4px)}
+#font-families [role=option] {display:flex;align-items:baseline;justify-content:space-between;gap:.75rem;
+  font-size:1.08rem;line-height:1.5;padding:.36rem .6rem;border-radius:.24rem;cursor:pointer}
+#font-families [role=option] span:first-child {white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#font-families [aria-hidden] {white-space:nowrap;color:var(--pine)}
+#font-families [aria-selected=true] {box-shadow:inset 3px 0 var(--pine);background:var(--sub-alt)}
+#font-families [role=option]:hover {background:color-mix(in srgb,var(--pine) 13%,var(--surface))}
 .ipa-text {font-family:"Gentium Plus",serif;font-weight:400}
 .encode-headword>span:first-child,.audio-head-info>strong,.lex-sheet .lex-head h2,.entry-hw,.relation-member strong,.relation-link {font-family:var(--word-face);font-weight:var(--word-weight,400)}
-.gloss-l2,.reveal-line,.sample-sentence .l2-line {font-family:var(--font-serif)}
+.reveal-line,.sample-sentence .l2-line {font-family:var(--font-serif)}
 @media(max-width:510px){.brand-btn .signature{width:4rem;height:2.6rem}}
 
 /* Dictionary: the index and the reading column scroll independently. */
-body[data-view=library] .viewport {padding-block:1rem 2rem;width:min(94vw,1440px)}
+body:is([data-view=library],[data-view=roots]) .viewport {padding-block:1rem 2rem;width:min(94vw,1440px)}
 .folio-library.page-wrap {max-width:none;width:100%}
 .folio-library .dictionary {gap:.8rem}
 .folio-library h2 {margin:0;font:1.65rem/1.3 var(--book)}
@@ -95,7 +110,7 @@ body[data-view=library] .viewport {padding-block:1rem 2rem;width:min(94vw,1440px
 .folio-no {font:italic 1.55em/1.18 var(--book);color:var(--main)}
 .lex-sheet .folio-sense h3 {font-size:1.26em;font-weight:600;line-height:1.52;margin:0 0 .22em}
 .folio-sense h3 em {font:italic 1em var(--font-serif);color:var(--main)}
-.folio-sense .gloss-l2 {font-size:1.22em;line-height:1.38;margin:.2em 0 .75em}
+.folio-sense .gloss-l2 {font-size:1.12em;margin:.2em 0 .75em}
 .folio-example {margin:.65em 0 0;padding-left:.92em;border-left:2px solid var(--rule)}
 .folio-example div[lang] {font:1.24em/1.4 var(--font-serif)}
 .folio-example mark.answer-hl {color:var(--pine);background:none;font-weight:700;padding:0}
@@ -121,3 +136,19 @@ body[data-view=library] .viewport {padding-block:1rem 2rem;width:min(94vw,1440px
   .folio-library .shelf-row .shelf-title {flex-basis:100%}
 }
 @media(max-width:510px){.folio-range>span{display:none}.folio-sense{grid-template-columns:1.35em minmax(0,1fr)}.folio-example{padding-left:.5em}}
+:is(.index-select,.root-learned,.root-sense) {user-select:text}
+.selection-note {
+  position:fixed; inset:auto; margin:0; box-sizing:border-box; width:max-content;
+  max-width:min(23rem,calc(100vw - 20px)); max-height:min(22rem,calc(100vh - 20px));
+  overflow:auto; overflow-wrap:anywhere; padding:.7rem .95rem;
+  color:var(--text); background:var(--surface); border:1px solid var(--rule-strong);
+  border-top:2px solid var(--pine); border-radius:5px; font-size:.96rem; line-height:1.6;
+  box-shadow:0 3px 12px rgb(49 41 23 / 8%);
+}
+.selection-note strong {font:var(--word-weight,400) 1.42em/1.35 var(--word-face);color:var(--pine)}
+.selection-note em,.selection-note footer {font-size:.9em;color:var(--sub)}
+.selection-note footer {border-top:1px solid var(--rule);margin-top:.42rem;padding-top:.35rem}
+.selection-note button {font:inherit;color:var(--pine);background:none;padding:0;border:0;cursor:pointer}
+.selection-note button:hover {background:var(--sub-alt)}
+.selection-note :is([data-root-id],[data-branch-preview]) {font-size:.9em;background:color-mix(in srgb,var(--pine) 8%,transparent);padding:0 .35em;border-radius:3px}
+.selection-note .selection-gloss {max-width:30em;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}

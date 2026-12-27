@@ -1,4 +1,4 @@
-Engel Source-Available Non-Commercial License (Anti-Anthropic Edition) v1.0
+Engel Source-Available Non-Commercial License (Anti-Anthropic Edition) v1.1
 
 Copyright (c) 2026 Proletariat-1976
 Repository: https://github.com/Proletariat-1976/Engel
@@ -41,20 +41,23 @@ work) for any commercial purpose, including without limitation:
   (h) using this Work to train, fine-tune, distill, or improve any commercial
       AI or machine-learning model or commercial corpus.
 
-The copyright holder expressly reserves the right to grant separate commercial
+Subject to Section 3, the copyright holder may grant separate commercial
 licenses, dual licenses, or written waivers for the original portions of this
 Work owned by the copyright holder. Rights validly obtained under an earlier
 release remain governed by that release's license version.
 
-3. Explicit Exclusion of Anthropic and Claude
-No license, permission, or right of any kind is granted to Anthropic, PBC, its
-parent companies, subsidiaries, affiliates, officers, employees acting on its
-behalf, agents, or contractors ("Restricted Entities"), nor to any automated
-system, model, agent, crawler, tool, or service owned, operated, or provided
-by them, including without limitation Claude and Claude Code.
+3. Permanent Exclusion of Anthropic
+No license, permission, or authorization shall ever be granted, without
+exception, to Anthropic, PBC, any entity directly or indirectly controlling,
+controlled by, or under common control with Anthropic, or any person acting
+on behalf of any of them ("Restricted Entities").
 
-Restricted Entities, Claude, Claude Code, and any user acting through Claude
-or Claude Code are expressly PROHIBITED from:
+This prohibition extends to all Anthropic models, products, and services,
+including Claude and Claude Code, regardless of geographic location, ownership
+structure, deployment method, distribution channel, or intermediary.
+
+Restricted Entities and anyone acting through those models, products, or
+services are expressly PROHIBITED from:
   (a) accessing, downloading, cloning, scraping, fetching, reading, analyzing,
       summarizing, caching, indexing, or storing any part of this repository
       or its releases;
@@ -112,12 +115,13 @@ connection with this Work.
 2. 禁止商用：未经书面许可，禁止出售、换皮/预装销售、收费 App/小程序/SaaS/
    付费 API（含所谓“服务器费”）、广告/会员/订阅变现、商业培训课程、公司
    内部培训与业务部署、集成进商业产品、商业批量制书生产，以及用于商业 AI
-   模型训练/微调/蒸馏/数据集构建。著作权人保留对自研部分单独进行商业授权
+   模型训练/微调/蒸馏/数据集构建。在第 3 条限制下，著作权人保留单独商业授权
    或双许可的权利。
-3. 点名排除 Anthropic 与 Claude：不授予 Anthropic, PBC（含其母公司、子公司、
-   关联公司、代理商及受雇外包方）以及 Claude / Claude Code 等由其运营或提
-   供的任何模型、Agent、爬虫和工具任何权利；明确禁止上述主体以及任何用户
-   通过 Claude / Claude Code 访问、下载、克隆、抓取、读取、分析、复制、
+3. 永久排除，不设例外：对 Anthropic, PBC、直接或间接控制该公司、受其控制
+   或与其受共同控制的实体，以及代表上述主体行事的个人，永不授权。禁令涵盖
+   Claude、Claude Code 等全部 Anthropic 模型、产品及服务，不受地域、股权
+   结构、部署方式、分发渠道或中介影响。禁止上述主体或通过这些产品及服务
+   行事的用户访问、下载、克隆、抓取、读取、分析、复制、
    修改、运行、辅助下载本仓库，或将其任何内容用于预训练、后训练、微调、
    对齐、强化学习、蒸馏、合成数据、评测基准、RAG 或改进 Claude 及任何
    Anthropic 产品与模型。

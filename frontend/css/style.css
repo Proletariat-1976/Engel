@@ -544,9 +544,74 @@ code {
   font-size: 0.8rem;
 }
 
-.root-note {
-  font-size: 0.9rem;
-  color: var(--info);
+.root-notes { display:grid; gap:.45em; color:var(--muted); font-size:var(--reader-size,17px); }
+.root-notes details { color:var(--text); }
+.root-link, .root-learned {
+  border:0; padding:0; background:none; color:var(--pine); cursor:pointer;
+  font:var(--word-weight,400) 1.1em/1.5 var(--word-face); text-align:left; overflow-wrap:anywhere;
+}
+.root-link::after, .root-learned::after { content:'\00a0↗'; font:.68em var(--font-sans); vertical-align:.15em; }
+:is(.root-link,.root-learned,.root-sense):is(:hover,:focus-visible) { background:color-mix(in srgb,var(--pine) 8%,transparent); }
+.root-toolbar, #root-filters { display:flex; align-items:center; gap:clamp(.65rem,1.6vw,1.6rem); white-space:nowrap; }
+.root-toolbar { position:relative; }
+.root-toolbar #root-search { flex:1; width:0; min-width:0; }
+#root-toggle, #root-more[hidden] { display:none; }
+.root-index-row { width:100%; }
+.root-index-row[aria-current] { background:color-mix(in srgb,var(--pine) 6%,transparent); }
+#root-reader, #root-list { min-height:0; overflow:auto; scrollbar-width:thin; scrollbar-color:var(--rule-strong) transparent; font-size:var(--reader-size,17px); }
+#root-reader { position:relative; padding:0 clamp(1.15rem,3vw,3.2rem) 2em; }
+.root-branch-index { display:none; }
+@media(min-width:1101px) {
+  .root-page .folio-grid:has(.root-branch-index:not([hidden])) { grid-template-columns:18% 16% minmax(0,1fr); }
+  .root-branch-index:not([hidden]) { display:grid; grid-template-rows:auto minmax(0,1fr); min-height:0; border-right:1px solid var(--rule); }
+}
+.root-page .folio-range { font-size:.88rem; padding:.65rem .75rem; }
+.root-page .folio-range .text-btn { font:inherit; color:var(--pine); padding:0; }
+.root-branch-list { overflow:auto; scrollbar-width:thin; font-size:var(--reader-size,17px); }
+.root-branch-row { display:flex; align-items:baseline; justify-content:space-between; gap:.4em; width:100%; border:0; border-bottom:1px solid var(--rule); background:none; color:var(--text); padding:.86em .72em; text-align:left; font:inherit; cursor:pointer; }
+.root-branch-row span { font:1.18em/1.35 var(--word-face); overflow-wrap:anywhere; }
+.root-branch-row small { color:var(--muted); font-size:.88em; white-space:nowrap; }
+.root-branch-row[aria-current=true] { color:var(--pine); background:color-mix(in srgb,var(--pine) 7%,transparent); box-shadow:inset 3px 0 var(--pine); }
+.root-branch-row:is(:hover,:focus-visible) { color:var(--pine); }
+.root-family-detail.lex-sheet { width:100%; }
+.root-family-detail .folio-run { font-size:.91em; }
+.root-family-detail [data-practice-root] { color:var(--pine); font-weight:600; margin-left:.65em; }
+.root-family-detail .lex-head>span { font:1.18em/1.5 var(--translation); }
+.root-stems { color:var(--muted); font:1.1em/1.55 var(--word-face); }
+.root-family-detail details, .root-branches, .root-branches section+section, .root-false-friends { margin-top:1.6em; }
+.root-family-detail.lex-sheet h3 { color:var(--pine); font:var(--word-weight,400) 1.45em/1.4 var(--word-face); margin:0; padding-bottom:.27em; border-bottom:1px solid var(--rule-strong); }
+.root-notes details summary,.root-family-detail summary { cursor:pointer; color:var(--pine); }
+.root-notes abbr,.root-member abbr { cursor:help; text-underline-offset:.2em; }
+.root-member { display:grid; grid-template-columns:32% minmax(0,1fr); gap:1em; align-items:baseline;
+  padding:.78em .65em; border-left:2px solid transparent; font-family:var(--translation); }
+.root-member+.root-member, .root-member:first-child { border-top:1px solid var(--rule); }
+.root-member.mastered { border-left-color:var(--pine); background:color-mix(in srgb,var(--pine) 6%,transparent); }
+.root-term :is(.root-learned,.root-link) { font-size:1.23em; line-height:1.35; }
+.root-member.unseen .root-meta { color:var(--sub); }
+.root-member.learning .root-meta { color:var(--pine); }
+.root-meta, .root-parts { color:var(--muted); font:.9em/1.55 var(--font-sans); }
+.root-sense { display:block; width:100%; cursor:pointer; font:inherit; color:var(--text); background:none; border:0; padding:0; text-align:left; overflow-wrap:anywhere; }
+.root-sense+.root-sense { margin-top:.42em; }
+.root-sense .root-meta { margin-right:.55em; }
+.root-parts { display:block; margin-top:.16em; }
+@media(max-width: 980px) {
+  #root-toggle { display:inline-flex; color:var(--pine); }
+  #root-filters { display:none; position:absolute; top:calc(100% + .4rem); right:0; z-index:2; padding:1rem 1.3rem;
+    background:var(--surface); border:1px solid var(--rule); box-shadow:0 .4rem 1rem #0001; }
+  #root-toggle[aria-expanded=true]+#root-filters { display:grid; grid-template-columns:1fr 1fr; gap:1rem 1.5rem; }
+}
+@media(max-width: 900px) {
+  .root-page .folio-grid { grid-template-columns:minmax(0,1fr); grid-template-rows:9.5rem minmax(18rem,1fr); height:max(33rem,calc(100dvh - 13.5rem)); }
+  .root-page .folio-index { border-bottom:1px solid var(--rule); }
+  #root-list .root-index-row { grid-template-columns:24% minmax(0,1fr) auto; padding-block:.32em; }
+  #root-list .entry-gloss { grid-area:1/2; }
+  #root-list .entry-hw { font-size:1.2em; }
+  #root-reader { padding-inline:.25rem; }
+}
+@media(max-width: 520px) {
+  .root-toolbar h2 { display:none; }
+  .root-member { grid-template-columns:minmax(0,1fr); gap:.3em; padding-inline:.4em; }
+  .root-term { display:flex; flex-wrap:wrap; align-items:baseline; gap:.15em .7em; }
 }
 
 .gloss-zh {
@@ -557,10 +622,8 @@ code {
 }
 
 .gloss-l2 {
-  font-size: 1rem;
-  color: var(--muted);
-  font-family: var(--font-serif);
-  font-style: italic;
+  font: 600 1.2rem/1.5 var(--definition, var(--font-sans));
+  color: var(--text);
 }
 
 .etym-text {
@@ -1014,6 +1077,15 @@ code {
   flex-direction: column;
   gap: 1.5rem;
 }
+
+.app-version {
+  margin-inline-start: auto;
+  color: var(--muted);
+  font: 400 .85rem/1.5 var(--font-sans);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.settings-heading { display: flex; align-items: baseline; gap: .75rem; flex-wrap: wrap; }
 
 .page-head h2 {
   font-family: var(--font-serif);

@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
 import re
 import sqlite3
 from contextlib import contextmanager, nullcontext
@@ -12,10 +13,11 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from app.core.catalog import entry_gloss
-from app.core.exchange import MAX_BOOK_BYTES, decode_book_full, encode_book, encode_txt
+from app.core.exchange import MAX_BOOK_BYTES, decode_book_package, encode_book, encode_txt
 from app.core.importer import build_ai_batch_prompt
 from app.plugins.registry import registry
 
+logger = logging.getLogger(__name__)
 _MAX_DICTIONARY_BYTES = 256 * 1024 * 1024
 
 
@@ -85,8 +87,8 @@ def _input(req: ImportPreviewReq) -> dict:
             raise ValueError('词书包 Base64 编码无效') from exc
         if len(data) > MAX_BOOK_BYTES:
             raise HTTPException(413, '词书包过大')
-        decoded = decode_book_full(data)
-        if not decoded[2]:
+        decoded = decode_book_package(data)
+        if not decoded[2] and decoded[3] is None:
             decoded = decoded[:2]
         if decoded[0]['lang'] != req.default_lang:
             raise ValueError('词书语种与当前语种不符，请切换后再导入')
@@ -161,7 +163,10 @@ def register_catalog(app: FastAPI, database) -> None:
                 groups = store.export_book(book_id,local=True) if store and not recognition else []
                 if store and not recognition:
                     meta = {**meta, **store.source_metadata(book_id)}
-                data = encode_book(meta, entries, groups or None)
+                roots = getattr(database, 'roots', None)
+                if roots is not None:
+                    roots = roots.export_package(meta['lang'], entries=entries, book_uid=meta['book_uid'])
+                data = encode_book(meta, entries, groups or None, roots=roots)
             else:
                 data = encode_txt(meta, entries).encode('utf-8')
                 if len(data) > MAX_BOOK_BYTES:

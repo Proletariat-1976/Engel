@@ -19,6 +19,8 @@ def private_storage(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, 'AUDIO_CONFIG_PATH', root / 'audio.json')
     monkeypatch.setattr(paths, 'QUOTES_PATH', root / 'quotes.json')
     monkeypatch.setattr(quotes, 'QUOTES_PATH', paths.QUOTES_PATH)
+    monkeypatch.setattr(paths, 'MODELS_DIR', root / 'models')
+    monkeypatch.setattr(database, 'ROOT_INDEX_PATH', root / 'none.gz')
     # DatabaseManager imports the defaults by value.
     for module in (paths, database):
         monkeypatch.setattr(module, 'USER_DB_PATH', user / 'test.db')

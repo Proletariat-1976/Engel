@@ -1,7 +1,7 @@
 import { api } from './api.js';
 import { esc } from './catalog.js';
 
-export async function bindProfiles(root) {
+export async function bindProfiles(root, openModal) {
   const data = await api.profiles();
   if (!root.isConnected) return;
   const current = data.items.find(p => p.id === data.current);
@@ -10,8 +10,9 @@ export async function bindProfiles(root) {
     <div class="toolbar"><strong>学习档案 · ${esc(current.name)}</strong>
       <button id="profile-backup" class="btn btn-sm">备份当前档案</button></div>
     <div class="profile-line"><select aria-label="本地学习档案" id="profile-list" class="select"></select>
-      <button id="profile-switch" class="btn btn-sm">切换档案</button></div>
-    <div class="book-note">各档案的进度、词书、训练现场和设置相互独立。切换将重新载入页面，请先保存设置。此功能不设密码。</div>
+      <button id="profile-switch" class="btn btn-sm">切换档案</button>
+      <button id="profile-delete" class="btn btn-sm btn-danger" disabled>删除所选档案</button></div>
+    <div class="book-note">切换会重新载入页面，请先保存设置。要删除当前档案，请先切换到要保留的档案。档案之间不设密码。</div>
     <details><summary>新建档案或从备份恢复</summary>
       <div class="profile-line"><input id="profile-name" aria-label="新档案名" class="input" maxlength="32" placeholder="新档案名">
         <select id="profile-kind" class="select" aria-label="档案类型"><option value="longterm">长期学习</option><option value="experiment">实验</option></select>
@@ -24,19 +25,54 @@ export async function bindProfiles(root) {
   const list = q('#profile-list'), status = q('#profile-result');
   for (const p of data.items) list.add(new Option(label(p),p.id));
   list.value = data.current;
-  const sync = () => { q('#profile-switch').disabled = list.value===data.current; };
+  const sync = () => {
+    const active = !list.value || list.value === data.current;
+    q('#profile-switch').disabled = active;
+    q('#profile-delete').disabled = active;
+  };
   list.onchange = sync;
   sync();
-  function bind(id, action) {
-    q(id).onclick = async () => {
-      const controls = root.querySelectorAll('button,select,input');
-      controls.forEach(el=>el.disabled=true);
-      status.textContent = '正在处理…';
-      try { await action(); }
-      catch (err) { status.textContent = err.message; }
-      finally { controls.forEach(el=>el.disabled=false); sync(); }
-    };
+  async function run(action) {
+    const controls = root.querySelectorAll('button,select,input');
+    controls.forEach(el=>el.disabled=true);
+    status.textContent = '正在处理…';
+    try { await action(); }
+    catch (err) { status.textContent = err.message; }
+    finally { controls.forEach(el=>el.disabled=false); sync(); }
   }
+  function bind(id, action) {
+    q(id).onclick = () => run(action);
+  }
+  q('#profile-delete').onclick = () => {
+    const target = data.items.find(p => p.id === list.value);
+    if (!target || target.id === data.current) return;
+    openModal('删除学习档案？', `<div class="book-form">
+      <strong>将永久删除「<bdi style="white-space:pre-wrap">${esc(target.name)}</bdi>」</strong>
+      <p>此档案的学习记录、词书、个人词典、设置和音频缓存将被删除，无法撤销。当前档案「${esc(current.name)}」不受影响。</p>
+      <p>如需保留进度，请取消，切换到该档案并将备份另存到档案目录之外。${target.id === 'experiment' ? '原 backups 目录会保留。' : '档案目录内的自动快照会一并删除。'}</p>
+      <label>输入要删除的档案名以确认<input id="profile-confirm-name" class="input" autocomplete="off" spellcheck="false"></label>
+      <div class="toolbar-group"><button class="btn" data-cancel>取消</button>
+        <button id="profile-delete-confirm" class="btn btn-danger" disabled>永久删除</button></div></div>`, (body, close) => {
+      const name = body.querySelector('#profile-confirm-name');
+      const confirm = body.querySelector('#profile-delete-confirm');
+      body.querySelector('[data-cancel]').onclick = close;
+      name.oninput = () => { confirm.disabled = name.value !== target.name; };
+      confirm.onclick = () => {
+        if (name.value !== target.name || list.value !== target.id || !root.isConnected) return;
+        confirm.disabled = true;
+        close();
+        run(async () => {
+          const result = await api.deleteProfile(target.id, target.name);
+          data.items = data.items.filter(p => p.id !== target.id);
+          list.remove(list.selectedIndex);
+          list.value = data.current;
+          status.textContent = result.cleanup_pending
+            ? `已移除「${target.name}」，部分文件未能清理，请检查 profiles/${result.cleanup_pending}。`
+            : `已删除「${target.name}」。当前仍是「${current.name}」。`;
+        });
+      };
+    });
+  };
   bind('#profile-switch',async () => {
     await api.switchProfile(list.value);
     location.replace('/');
@@ -48,6 +84,7 @@ export async function bindProfiles(root) {
     if (restore && !file) throw Error('请先选择 .vprofile 备份');
     if (restore && file.size>512*1024*1024) throw Error('档案不能超过 512 MiB');
     const result = restore ? await api.restoreProfile(profile,file) : await api.createProfile(profile);
+    data.items.push(result);
     list.add(new Option(label(result),result.id));
     list.value = result.id;
     status.textContent = `已${restore?'恢复':'创建'}「${result.name}」。点击上方“切换档案”进入，当前仍是「${current.name}」。`;

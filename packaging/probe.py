@@ -52,6 +52,8 @@ try:
         entries = client.get('/api/entries', headers=headers).raise_for_status().json()
         if entries['total'] != 0 or entries['items']:
             raise RuntimeError('Expected an empty library')
+        assert client.get('/api/health').json()['version'] == '1.1.0'
+        assert not client.get('/api/roots', headers=headers).raise_for_status().json()['total']
         data = client.get('/api/profiles/backup', headers=headers).raise_for_status().content
         restored = client.post('/api/profiles/restore', params={'name': '迁移检查'}, headers=headers,
                                content=data).raise_for_status().json()

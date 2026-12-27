@@ -143,14 +143,8 @@ function setupReader(dialog, people, index) {
   }
 
   function changeLanguage(i) {
-    // The approved parallel edition of Mao's biography aligns all 44 paragraphs.
-    const anchor = people[index].who === '毛泽东' && pane.scrollTop > 0 ? visibleBlock() : -1;
     language = i;
     show(index);
-    if (anchor >= 0) {
-      pane.scrollTop += prose.children[anchor].getBoundingClientRect().top - pane.getBoundingClientRect().top;
-      progress();
-    }
   }
 
   function resize(step) {

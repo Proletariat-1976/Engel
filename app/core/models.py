@@ -14,7 +14,7 @@ StudyMode = Literal['recall', 'recognition']
 StudyFilter = Literal['all', 'recall', 'recognition']
 LifecycleState = Literal["new", "encoded_pending_first_test", "active", "suspended"]
 Verdict = Literal["exact", "typo", "valid_synonym", "form_slip", "miss"]
-QuoteCategoryFilter = str
+QuoteCategoryFilter = Literal["all", "revolutionary", "sla"]
 
 
 class ContextItem(BaseModel):
@@ -155,6 +155,7 @@ class Typography(BaseModel):
     bold_mark: bool = True
     head: str = Field(default='', max_length=96)
     body: str = Field(default='', max_length=96)
+    definition: str = Field(default='', max_length=96)
     chinese: str = Field(default='', max_length=96)
     ui: str = Field(default='', max_length=96)
     weight: Literal[400, 600, 700] = 400
@@ -191,7 +192,7 @@ class AppSettings(BaseModel):
 
 class QuoteItem(BaseModel):
     id: str
-    category: str
+    category: Literal["revolutionary", "sla"]
     sub_category: str = ""
     text: str
     translation: str | None = None

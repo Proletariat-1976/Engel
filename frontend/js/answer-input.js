@@ -36,6 +36,9 @@ export function answerReady(inputs, showToast, reveal=false) {
 
 export function bindAnswerInput(input, lang) {
   if (!['en','de'].includes(lang)) return;
+  if (input.closest('.cloze-sentence') && document.getElementById('cue-form')) {
+    input.setAttribute('aria-describedby', 'cue-form');
+  }
   input.lang = lang;
   input.autocapitalize = 'off';
   input.setAttribute('autocorrect','off');

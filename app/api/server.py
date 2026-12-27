@@ -219,8 +219,11 @@ def create_app(
 
 
 def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
+    from app.startup_trace import record_startup
+    record_startup("profile initialization begin")
     database = db or DatabaseManager()
     database.init_all()
+    record_startup("database and relation index initialized")
     sessions = SessionManager(database)
     practice = Practice(database)
     audio = audio_manager or AudioManager()
@@ -529,16 +532,30 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(400,str(exc)) from exc
 
+    @app.get('/api/lookup')
+    def lookup_selection(lang: str, text: str = Query(max_length=80), question_id: str = '',
+                         round_id: str = '', index: int = Query(0, ge=0, lt=50), detail: bool = False):
+        from app.core.lookup import lookup, study_guard
+        if not registry.has(lang):
+            raise HTTPException(400, '未安装该语种')
+        try:
+            hidden = (practice.lookup_guard(PracticeRef(round_id=round_id, index=index), lang)
+                      if round_id else study_guard(sessions, lang, question_id))
+            return lookup(database, lang, text, hidden, detail)
+        except ValueError as exc:
+            raise HTTPException(400, '本次划词不可用') from exc
+
     @app.get("/api/entries")
     def list_entries(
         lang: str | None = None,
         q: str | None = None,
         include_suspended: bool = True, book_id: str = '', level: str = '',
         offset: int = Query(0,ge=0), limit: int = Query(50,ge=1,le=200), lemma_uid: str = '',
-        sense_uid: str = '',
+        sense_uid: str = '', installed_only: bool = False,
     ) -> dict[str, Any]:
         rows, total = database.library_page(lang,q or '',include_suspended,book_id,level,offset,limit,
-                                            lemma_uid=lemma_uid,sense_uid=sense_uid,study_only=bool(sense_uid))
+                                            lemma_uid=lemma_uid,sense_uid=sense_uid,installed_only=installed_only,
+                                            study_only=bool(sense_uid) and not installed_only)
         non_active_labels = {
             "new": "未开始",
             "encoded_pending_first_test": "待首测",
@@ -564,6 +581,28 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
             raise HTTPException(404,'词条不存在')
         notes = database.display_notes(entry, usage_id, dictionary=dictionary)
         return {'groups':notes.pop('relation_groups'), **notes}
+
+    @app.get('/api/roots')
+    def roots(lang: str = 'en', q: str = '', branch: str = '', status: str = '',
+              progress: str = '', size: str = '', installed_only: bool = False,
+              offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=2000)):
+        if not registry.has(lang):
+            raise HTTPException(400, '未安装该语种')
+        return database.roots.list_roots(lang, q, branch, status, limit, offset, progress, size, installed_only)
+
+    @app.get('/api/roots/entry/{sense_uid:path}')
+    def entry_roots(sense_uid: str, lang: str = 'en', usage_id: str = ''):
+        entry = database.find_by_sense_uid(lang, sense_uid)
+        if not entry:
+            raise HTTPException(404, '词条不存在')
+        return database.roots.for_entry(entry.sense_uid, lang, usage_id)
+
+    @app.get('/api/roots/{root_id:path}')
+    def root_family(root_id: str, lang: str = 'en'):
+        item = database.roots.family(root_id, lang)
+        if item is None:
+            raise HTTPException(404, '词根不存在')
+        return item
 
     @app.patch('/api/entries/custom/{entry_id}')
     def revise_entry(entry_id: str, patch: dict):

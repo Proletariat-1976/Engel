@@ -8,7 +8,7 @@ from typing import Any
 from app.core.relation_store import (
     RelationStore, RelationType, answer_key, comparison_text, context_fingerprint, member_key, validate_network,
 )
-from app.core.replacement import Derivation
+from app.core.replacement import Derivation, rules_for
 from app.core import replacement_en as en, replacement_de as de
 from app.core.replacement_en import check_english_replacement
 from app.core.replacement_de import check_german_replacement
@@ -62,10 +62,11 @@ class _Pair:
     def result(self, verdict, reason, note=''):
         hidden = {_word(m).lower() for m in self.group['members']} - {
             _word(self.candidate).lower(),_word(self.target).lower()}
-        def profile(m):
-            return comparison_text(m.get('profile') or m.get('cue_tag',''),hidden)
+        def profile(m, side):
+            return comparison_text(self.edge.get('profile_'+side) or m.get('profile') or m.get('cue_tag',''),hidden)
+        target, candidate = ('from', 'to') if self.target_is_narrow else ('to', 'from')
         return Derivation(verdict, reason, self.kind, note, self.group['cluster_id'],
-                          profile(self.candidate), profile(self.target))
+                          profile(self.candidate,candidate), profile(self.target,target))
 
 
 def _pairs(group, target, candidate, fallback):
@@ -83,12 +84,29 @@ def _pairs(group, target, candidate, fallback):
         if not src or forward or (dst in left and src in right):
             found = True
             yield _Pair(group,target,candidate,edge,forward)
-    if not found and (not kinds or (len(kinds)==1 and kinds <= {'near','equiv'})):
+    if not found and not group.get('explicit_only') and (not kinds or (len(kinds)==1 and kinds <= {'near','equiv'})):
         yield _Pair(group,target,candidate,{'type':next(iter(kinds),'near')})
 
 
+def _ambiguous_german_form(answer, current, other, bare, ascii_ok):
+    # Keep the article and the ß/ss distinction. Only the case annotation
+    # after '+' is omitted when the learner types a German headword.
+    head = answer_key(_word(current).partition('+')[0])
+    alternative = answer_key(_word(other).partition('+')[0])
+    if not head:
+        return False
+    if head == alternative:
+        return True
+    # An explicit alternative (der See / die See) identifies the other word.
+    # A shared form alone (See, or hält without the prefix of einhalten)
+    # cannot identify it: keep the language plugin's original diagnosis.
+    if _matches(answer, alternative, 'de', ascii_ok):
+        return False
+    return _surface(answer, current, 'de', bare, ascii_ok)
+
+
 def _candidates(groups, ref, answer, target, lang, bare, ascii_ok):
-    pairs, near_groups = [], set()
+    pairs = []
     for group in groups:
         if group['kind'] != 'Subgroup':
             continue
@@ -97,21 +115,25 @@ def _candidates(groups, ref, answer, target, lang, bare, ascii_ok):
         if not current:
             continue
         for other in members:
-            if other is current:
+            if other is current or not _surface(answer,other,lang,bare,ascii_ok):
                 continue
-            edges = list(_pairs(group,current,other,target))
-            if any(p.kind=='near' for p in edges):
-                near_groups.add(group['cluster_id'])
-            if _surface(answer,other,lang,bare,ascii_ok):
-                pairs.extend(edges)
-    return pairs, near_groups
+            if lang == 'de' and _ambiguous_german_form(answer, current, other, bare, ascii_ok):
+                continue
+            pairs.extend(_pairs(group,current,other,target))
+    return pairs
 
 
 def _form_check(lang, sentence, candidate, target, pair, ipa='', candidate_morph=None,
-                target_morph=None, pos='', ascii_ok=False):
+                target_morph=None, pos='', ascii_ok=False, answer_slots=None):
     group = pair.group if pair else {}
     member = pair.candidate if pair else {}
     rules = group.get('condition_rules') or group.get('condition','')
+    if pair and pair.edge.get('condition_rules'):
+        rules = {**rules_for(rules), **pair.edge['condition_rules']}
+    if isinstance(rules,dict):
+        if (('only_sentences' in rules and sentence not in rules['only_sentences']) or
+                sentence in rules.get('excluded_sentences', ())):
+            return Derivation('miss','本句不满足用法对的语境限制')
     if lang == 'en':
         if pair:
             pos = _pos(member) or _pos(pair.target) or pos
@@ -123,15 +145,22 @@ def _form_check(lang, sentence, candidate, target, pair, ipa='', candidate_morph
     if lang == 'de':
         return check_german_replacement(sentence,candidate,target,condition=rules,
             candidate_morph=_de_morph(member) if pair else candidate_morph,
-            target_morph=_de_morph(pair.target) if pair else target_morph,ascii_ok=ascii_ok)
+            target_morph=_de_morph(pair.target) if pair else target_morph,ascii_ok=ascii_ok,answer_slots=answer_slots)
     return Derivation('unknown','没有此语种的替换检查器')
 
 
-def project(group, current, other, sentence, target):
+def _allows_bound_sentence(pair, sentence):
+    return pair.group['lang'] == 'de' and sentence in pair.edge.get('condition_rules', {}).get('bound_sentences', ())
+
+
+def project(group, current, other, sentence, target, *, relation_pair=None):
     """Project a member into a slot for the compiler/import audit, not a grading whitelist."""
     lang = group['lang']
-    pair = _Pair(group,current,other,{})
     word = _word(other)
+    pair = relation_pair or next(_pairs(group,current,other,target),None)
+    if not pair and group.get('explicit_only'):
+        return word,Derivation('unknown','此子组未登记该用法对')
+    pair = pair or _Pair(group,current,other,{})
     if lang=='en':
         pos = _pos(other) or _pos(current)
         before,_,after = sentence.lower().partition('___')
@@ -153,7 +182,7 @@ def derive(store: RelationStore, *, member_ref: dict[str, Any], sentence: str | 
            candidate: str, target: str, lang: str, fingerprint: str = '', ipa: str = '',
            candidate_morph: dict[str, Any] | None = None, target_morph: dict[str, Any] | None = None,
            pos: str = '', subgroup_id: str = '', legacy_allowed=False, legacy_confusable=False,
-           personal_allow=False, ascii_ok=False) -> Derivation:
+           personal_allow=False, ascii_ok=False, answer_slots=None) -> Derivation:
     """Decide a non-exact answer. Unknown delegates to the language plugin, never grants a retry."""
     answer = answer_key(candidate)
     if not answer:
@@ -169,7 +198,7 @@ def derive(store: RelationStore, *, member_ref: dict[str, Any], sentence: str | 
 
     bare = not sentence
     approved = history == 'confirmed_allow' or legacy_allowed
-    pairs, near_groups = _candidates(store.groups_for(member_ref,lang),member_ref,answer,target,lang,bare,ascii_ok)
+    pairs = _candidates(store.groups_for(member_ref,lang),member_ref,answer,target,lang,bare,ascii_ok)
     # A sentence selects the applicable near subgroup, not an exemption
     # from an independent confusable or directional restriction.
     conflict = next((p for p in pairs if p.kind=='confusable'),None)
@@ -199,20 +228,9 @@ def derive(store: RelationStore, *, member_ref: dict[str, Any], sentence: str | 
     if legacy_confusable and not approved:
         return Derivation('miss','此用法标记为易混词。','confusable',pin)
     if subgroup_id and not bare:
-        pairs = [p for p in pairs if p.group['cluster_id']==subgroup_id]
-        near_groups.intersection_update({subgroup_id})
+        pairs = [p for p in pairs if p.group['cluster_id']==subgroup_id or _allows_bound_sentence(p,sentence)]
     if not pairs and not approved:
         return Derivation('unknown','没有适用于本义项和候选词的关系')
-
-    # A spelling shared by different senses is not a shared member. Only
-    # near subgroups compete for this reading; unrelated strict pairs do not.
-    if not approved and not any(p.kind=='equiv' for p in pairs):
-        membership = {}
-        for p in pairs:
-            membership.setdefault(member_key(p.candidate['member_ref']),set()).add(p.group['cluster_id'])
-        pairs = [p for p in pairs if membership[member_key(p.candidate['member_ref'])] >= near_groups]
-        if not pairs:
-            return Derivation('unknown','未指定子组，候选不在各近义子组的交集内')
 
     if not bare:
         # An old book may register an alternative without a network. Look up
@@ -220,12 +238,28 @@ def derive(store: RelationStore, *, member_ref: dict[str, Any], sentence: str | 
         if (lang=='en' and approved and not ipa and store.db and
                 re.search(r'\ban?\s*$',sentence.partition('___')[0],re.I)):
             ipa = store.installed_ipa(lang,answer)
-        for pair in pairs or [None]:
-            check = _form_check(lang,sentence,candidate.strip(),target,pair,ipa,candidate_morph,target_morph,pos,ascii_ok)
+        if not pairs:
+            check = _form_check(lang,sentence,candidate.strip(),target,None,ipa,candidate_morph,target_morph,pos,ascii_ok)
             if check.verdict == 'miss':
                 return Derivation('miss',check.reason,'form_conflict',pin)
-            if check.verdict == 'unknown' and (not approved or (pair and pair.group.get('condition_rules'))):
-                return Derivation('miss' if approved else 'unknown',check.reason,'condition',pin)
+        else:
+            passing, failure = [], None
+            for pair in pairs:
+                check = _form_check(lang,sentence,candidate.strip(),target,pair,ipa,candidate_morph,target_morph,pos,
+                                    ascii_ok,answer_slots)
+                if check.verdict == 'valid_synonym':
+                    passing.append(pair)
+                elif check.verdict == 'miss':
+                    if failure is None or failure.relation != 'form_conflict':
+                        failure = Derivation('miss',check.reason,'form_conflict',pin)
+                elif check.verdict == 'unknown':
+                    if approved and not (pair.group.get('condition_rules') or pair.edge.get('condition_rules')):
+                        passing.append(pair)
+                    elif failure is None:
+                        failure = Derivation('miss' if approved else 'unknown',check.reason,'condition',pin)
+            if not passing:
+                return failure
+            pairs = passing
     if pairs:
         chosen = next((p for p in pairs if p.kind=='equiv' and
                        (not bare_equiv or member_key(p.candidate['member_ref']) in bare_equiv)), pairs[0])

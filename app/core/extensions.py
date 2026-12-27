@@ -130,14 +130,16 @@ def _prepare(row: dict, lang: str) -> tuple[str, str, str]:
 
 
 class Extensions:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, readonly=False):
         self.path = Path(path).resolve()
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.readonly = readonly
+        if not readonly:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as db:
             app_id = db.execute("PRAGMA application_id").fetchone()[0]
             if app_id == _APP_ID:
                 return
-            if app_id or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
+            if readonly or app_id or db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
                 raise ValueError("指定文件不是独立扩展词典库")
             db.execute("PRAGMA auto_vacuum=FULL")  # reclaim freed pages on uninstall
             db.execute("PRAGMA journal_mode=WAL")
@@ -155,7 +157,8 @@ class Extensions:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        with closing(sqlite3.connect(self.path.as_uri(), uri=True, timeout=30)) as db, db:
+        uri = self.path.as_uri() + ('?mode=ro' if self.readonly else '')
+        with closing(sqlite3.connect(uri, uri=True, timeout=30)) as db, db:
             db.row_factory = sqlite3.Row
             db.execute("PRAGMA foreign_keys=ON")
             yield db

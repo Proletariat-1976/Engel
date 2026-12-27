@@ -4,6 +4,7 @@ optional submission-time ASCII umlaut/ß matching, and 5-tier grading.
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from app.core.models import (
@@ -48,6 +49,13 @@ DE_PREPOSITIONS_AND_PREFIXES = {
 }
 UMLAUT_CHARS = set("äöüÄÖÜß")
 UMLAUT_PAIRS = {("a", "ä"), ("ä", "a"), ("o", "ö"), ("ö", "o"), ("u", "ü"), ("ü", "u")}
+
+
+def noun_prompt(lang: str, hint: str | None) -> str | None:
+    """Only pass a standard German noun label to other blind exercises."""
+    if lang == 'de' and re.fullmatch(r'(?:单数|复数)?(?:第[一二三四]格)?冠词\s*\+\s*名词', hint or ''):
+        return hint
+    return None
 
 
 def _normalize_plural_expected(raw_plural: str) -> str:

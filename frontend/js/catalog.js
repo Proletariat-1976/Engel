@@ -125,7 +125,7 @@ export function bindBatch({ lang, showToast, study, browse, renderNotes }) {
           const out = await api.commitBatchImport({ ...data, selections, fingerprint: res.fingerprint,
             skip_duplicates: true, skip_stage0: skipStage0 });
           if (!valid()) return;
-          const summary = `新建 ${out.imported_count} · 新关联 ${out.linked_count} · 更新 ${out.updated_count} · 补充例句 ${out.added_examples} · 退休 ${out.retired_examples || 0} · 恢复 ${out.restored_examples || 0} · 冲突未导入 ${out.blocked_count || 0} · 待补全 ${out.pending_count} · 语音排队 ${out.audio_queued} · 错误 ${out.error_count}`;
+          const summary = res.root_summary?.only ? '已更新当前档案的词根索引。' : `新建 ${out.imported_count} · 新关联 ${out.linked_count} · 更新 ${out.updated_count} · 补充例句 ${out.added_examples} · 退休 ${out.retired_examples || 0} · 恢复 ${out.restored_examples || 0} · 冲突未导入 ${out.blocked_count || 0} · 待补全 ${out.pending_count} · 语音排队 ${out.audio_queued} · 错误 ${out.error_count}`;
           slot.innerHTML = `<div class="step-card">
             <strong style="color:var(--ok)">${esc(summary)}</strong>
             ${importIssues(out.warnings, '导入提醒', 'warn')}
@@ -211,11 +211,13 @@ function previewRow(entry, i, selected, renderNotes) {
 
 function renderPreview(slot, res, title, renderNotes, commit) {
   const { entries, metadata, format_detected } = res;
+  const roots = res.root_summary;
   const meta = [metadata?.title, metadata?.author, metadata?.version, metadata?.lang, metadata?.domain,
     metadata?.level, metadata?.source, metadata?.license_text].filter(Boolean).map(esc).join(' · ');
   slot.innerHTML = `<section class="step-card" style="overflow-wrap:anywhere">
-    <div class="step-title"><span class="step-num">02</span>预览 ${esc(FORMAT_LABELS[format_detected] || format_detected)} → ${esc(title)}</div>
+    <div class="step-title"><span class="step-num">02</span>预览 ${esc(FORMAT_LABELS[format_detected] || format_detected)} → ${roots?.only ? '当前档案的词根索引' : esc(title)}</div>
     ${meta ? `<div class="book-note">原词书：${meta}</div>` : ''}
+    ${roots ? `<div class="book-note">词根包：${roots.nodes} 个词根 · ${roots.edges} 条义项关系 · ${roots.cognates} 对同源词</div>` : ''}
     ${importIssues(res.errors, '无法导入', 'err')}${importIssues(res.warnings, '提醒', 'warn')}
     ${entries.length ? `<div class="toolbar">
       <span id="imp-totals" class="book-note" aria-live="polite"></span>
@@ -225,8 +227,10 @@ function renderPreview(slot, res, title, renderNotes, commit) {
     <div class="toolbar"><span class="book-note">同义项沿用原进度，补入新例句。待补全的词不参与训练。</span>
       <div id="imp-pages" class="toolbar-group book-note"></div></div>
     <div class="toolbar"><label class="checkbox-row"><input id="imp-skip-s0" type="checkbox">跳过新词浏览，直接盲测</label>
-      <button id="btn-imp-commit" class="btn btn-primary">确认批量导入</button></div>` : '未解析出有效词条，请检查文件或文本。'}
+      <button id="btn-imp-commit" class="btn btn-primary">确认批量导入</button></div>` : roots?.only ?
+      '<button id="btn-imp-commit" class="btn btn-primary">仅更新词根索引</button>' : '未解析出有效词条，请检查文件或文本。'}
   </section>`;
+  if (roots?.only) slot.querySelector('#btn-imp-commit').onclick = () => commit({},false);
   if (!entries.length) return;
   const rows = slot.querySelector('#imp-entries');
   const pages = slot.querySelector('#imp-pages');

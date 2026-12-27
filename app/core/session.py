@@ -44,6 +44,7 @@ class _AudioWindow:
     retests: set[str]
     skipped: set[str] = field(default_factory=set)
     encoded: list[str] = field(default_factory=list)
+    shown: list[str] = field(default_factory=list)
 
 
 class SessionManager(Training):
@@ -294,6 +295,12 @@ class SessionManager(Training):
         if card.lifecycle_state == "new" and card.card_type == "concept_recall":
             return self._preview_cue(plugin, card, entry, root_entry)
 
+        # Keep the root's forms available to the spoiler scrubber without
+        # offering the legacy etymology and cognates as L1 clues.
+        if hint_level:
+            entry = entry.model_copy(update={'etymology_note':'', 'cognates':[]})
+            if root_entry:
+                root_entry = root_entry.model_copy(update={'gloss_zh':'', 'gloss_l2':'', 'extra_fields':{}})
         if card.card_type == "form_drill":
             return plugin.build_cue(
                 card,
@@ -446,7 +453,7 @@ class SessionManager(Training):
 
             # 2. Due active review cards (excluding cards waiting in L2 retest queue)
             for card in self.db.candidates(target_lang, 'active', today, retest_ids, cutoff=now,
-                                           followups_only=answered if at_limit else None):
+                                           followups_only=answered if at_limit else None, scheduled_only=True):
                 if not self._is_card_playable(card):
                     continue
                 cue = self._build_cue_for_card(card, settings, hint_level=0,
@@ -459,6 +466,15 @@ class SessionManager(Training):
 
             if study_filter == 'all' and (recognition := self._recognition_item(target_lang, now, settings, summary, window=window)):
                 return recognition
+
+            # Imports that skipped preview share the review quota. Their creation
+            # timestamps must not put thousands of unseen words ahead of reviews.
+            if not at_limit and summary['due_words']:
+                card = self.db.next_unseen(target_lang, today, retest_ids, settings.stage0_batch_size,
+                    projected_recent=window.shown if window else (), direct_before=now)
+                if card:
+                    cue = self._build_cue_for_card(card, settings)
+                    return dict(status='item', cue=cue.model_dump(), queue_summary=summary)
 
             # 3. Micro-batch Stage 0 loop (per-language isolated, excluding retest queue & buried!)
             batch_size = settings.stage0_batch_size
@@ -508,7 +524,7 @@ class SessionManager(Training):
                 }
 
             # 4. Introduce next new word inside this language's Stage 0 micro-batch
-            card = self.db.next_new_preview(target_lang, today, retest_ids, batch_size,
+            card = self.db.next_unseen(target_lang, today, retest_ids, batch_size,
                 projected_recent=window.encoded if window else ()) if avail_new else None
             if card:
                 cue = self._build_cue_for_card(card, settings, hint_level=0)
@@ -644,7 +660,7 @@ class SessionManager(Training):
                     if settings.daily_review_mode != 'due' else set())
         window = _AudioWindow(settings, summary, answered, self._queued_retest_ids(lang))
         warm = list(self._audio_texts(item['cue'], current=True))
-        for _ in range(3):
+        for step in range(3):
             cue = item['cue']
             cid = cue['card_id']
             window.skipped.add(cid)
@@ -658,6 +674,9 @@ class SessionManager(Training):
                 new = item.get('recognition_new', not counts['due_reviews'])
                 counts['new_available' if new else 'due_reviews'] -= 1
             else:
+                # The real current item already has a persisted 'shown' event.
+                if step and not cue.get('resumed'):
+                    window.shown.append(cid)
                 if (summary['review_remaining'] and cue['card_type'] == 'concept_recall'
                         and cue['lifecycle_state'] == 'active' and cid not in answered | window.retests):
                     summary['review_remaining'] -= 1
@@ -792,6 +811,8 @@ class SessionManager(Training):
         plugin = registry.get(entry.lang)
         preview = plugin.build_stage0_preview(entry, root_entry)
         return {
+            "sense_uid": entry.sense_uid,
+            "usage_id": context.usage_id if context else '',
             "headword": entry.headword,
             "ipa": entry.ipa,
             "pos": entry.pos,

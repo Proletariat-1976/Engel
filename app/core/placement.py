@@ -160,6 +160,8 @@ def _view(db, run):
     question = {k:q[k] for k in ('id','sentence','gloss','cue','cue_lang','pos','lang','level',
                                   'blanks','feedback','message')} if q else None
     if q:
+        if q.get('tense_hint'):
+            question['tense_hint'] = q['tense_hint']
         # A paused run from the initial release has no per-slot word counts.
         counts = q.get('counts')
         if not counts and (pair := _material(db, run, q)):

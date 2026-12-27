@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import json
+import random
 import uuid
+from collections import defaultdict
 
 LEVELS = ('A1', 'A2', 'B1', 'B2', 'C1', 'C2', '?')
 # An empty level filter includes ungraded entries too. Use EXISTS, not a join:
@@ -11,6 +13,37 @@ ENABLED = """b.enabled=1 AND b.uninstalled=0 AND (b.level='' OR b.level=m.level)
 MODE_MATCH = """b.study_mode=CASE WHEN c.card_type='recognition' THEN 'recognition' ELSE 'recall' END"""
 IN_SCOPE = f"""EXISTS (SELECT 1 FROM book_entries m JOIN books b ON b.id=m.book_id
     WHERE m.entry_source=c.entry_source AND m.entry_id=c.entry_id AND b.lang=c.lang AND {ENABLED} AND {MODE_MATCH})"""
+
+# Direct-to-quiz imports are active, but their initial due time is just the insertion time.
+DIRECT = "(c.card_type='concept_recall' AND c.reps=0 AND c.encoded_at IS NULL AND c.due_at IS c.created_at)"
+
+
+def _mixed_window(rows, today):
+    """Shuffle each round of books, then sample within the chosen book.
+
+    The remaining count is a countdown: each draw moves back one position in
+    the same permutation until the round ends. No cursor to advance on refresh
+    or audio lookahead. Book/card UUIDs differ between independent imports.
+    """
+    pools = defaultdict(list)
+    for cid, book in rows:
+        pools[book].append(cid)
+    if not pools:
+        return []
+    books = sorted(pools)
+    cycle, position = divmod(len(rows) - 1, len(books))
+    rng = random.Random(f'{today}:{books}:{cycle}')
+    rng.shuffle(books)
+    first = books.pop(position)
+    # Keep backup candidates from other books for lemma and synonym spacing.
+    ids = []
+    for book in [first, *books]:
+        pool = pools[book]
+        draw = random.Random(f'{today}:{pool[0]}:{len(pool)}')
+        ids.extend(draw.sample(pool, min(len(pool), 32)))
+        if len(ids) >= 64:
+            break
+    return ids
 
 
 class BookStore:
@@ -317,7 +350,8 @@ class BookStore:
             (saved[0], source, entry_id)).fetchone())
 
     def library_page(self, lang=None, search='', include_suspended=True, book_id='', level='',
-                     offset=0, limit=50, study_only=False, *, for_export=False, lemma_uid='', sense_uid=''):
+                     offset=0, limit=50, study_only=False, *, for_export=False, lemma_uid='', sense_uid='',
+                     installed_only=False, sense_uids=None):
         """Page the dictionary before hydrating contexts, memberships or FSRS JSON."""
         from app.core.catalog import _attach, enrich
         params = dict(lang=lang or '', book=book_id, level=level, q=search.strip().casefold(),
@@ -326,6 +360,9 @@ class BookStore:
         if sense_uid:
             params['sense'] = sense_uid
             filters.append('s.sense_uid=:sense')
+        if sense_uids is not None:
+            params['senses'] = json.dumps(list(sense_uids))
+            filters.append('s.sense_uid IN (SELECT value FROM json_each(:senses))')
         if lemma_uid:
             params['lemma'] = lemma_uid
             filters.append('s.lemma_uid=:lemma')
@@ -354,6 +391,10 @@ class BookStore:
                             AND m.entry_id=e.id {book_test})''')
         if not include_suspended and not study_only:
             filters.append("c.lifecycle_state IS NOT 'suspended'")
+        if installed_only:
+            # A family includes all installed books, even outside today's study selection.
+            filters.append('''EXISTS (SELECT 1 FROM book_entries m JOIN books b ON b.id=m.book_id
+                WHERE m.entry_source=s.entry_source AND m.entry_id=e.id AND b.lang=e.lang AND b.uninstalled=0)''')
         if study_only:
             filters.append(f'''EXISTS (SELECT 1 FROM cards c WHERE c.entry_source=s.entry_source AND c.entry_id=e.id
                 AND c.card_type IN ('concept_recall','recognition') AND {IN_SCOPE}
@@ -503,12 +544,14 @@ class BookStore:
                     answered=json.dumps(list(answered)), excluded=json.dumps(list(excluded)))).fetchone())
 
     def candidates(self, lang, state, today, excluded, *, cutoff=None, limit=None,
-                   followups_only=None, early_after=None, card_ids=None):
+                   followups_only=None, early_after=None, card_ids=None, scheduled_only=False):
         where = ['c.lang=?','c.lifecycle_state=?','c.buried_until IS NOT ?',"c.card_type!='recognition'",IN_SCOPE,
                  'NOT EXISTS (SELECT 1 FROM placement_pending p WHERE p.card_id=c.card_id)']
         params = [lang,state,today]
         if state == 'new':
             where.append("c.card_type='concept_recall'")
+        if scheduled_only:
+            where.append(f'NOT {DIRECT}')
         if cutoff:
             where.append('(c.due_at IS NULL OR c.due_at<=?)')
             params.append(cutoff.isoformat())
@@ -530,29 +573,40 @@ class BookStore:
             for row in conn.execute(sql, (*params,limit if limit is not None else -1)):
                 yield self._row_to_card(row)
 
-    def next_new_preview(self, lang, today, excluded, batch_size, *, projected_recent=()):
-        """Space senses of the same lemma first, then avoid nearby synonym subgroups."""
-        cards = list(self.candidates(lang, 'new', today, excluded, limit=32))
-        if len(cards) < 2:
-            return cards[0] if cards else None
+    def next_unseen(self, lang, today, excluded, batch_size, *, projected_recent=(), direct_before=None):
+        """Draw across enabled recall books; count a shared card only once."""
+        direct = direct_before is not None
+        eligible = f"c.lifecycle_state='active' AND {DIRECT} AND c.due_at<=:cutoff" if direct else "c.lifecycle_state='new'"
         with self._connect_user() as conn:
+            rows = conn.execute(f'''SELECT c.card_id, min(m.book_id) FROM cards c
+                JOIN book_entries m USING(entry_source,entry_id) JOIN books b ON b.id=m.book_id
+                WHERE c.lang=:lang AND b.lang=c.lang AND {ENABLED} AND b.study_mode='recall'
+                AND c.card_type='concept_recall' AND {eligible} AND c.buried_until IS NOT :today
+                AND c.card_id NOT IN (SELECT value FROM json_each(:excluded))
+                AND NOT EXISTS (SELECT 1 FROM placement_pending p WHERE p.card_id=c.card_id)
+                GROUP BY c.rowid ORDER BY c.rowid''', dict(lang=lang,today=today,
+                    excluded=json.dumps(list(excluded)),cutoff=direct_before.isoformat() if direct else None)).fetchall()
+            cards = _mixed_window(rows, today)
+            if not cards:
+                return None
             recent = [r[0] for r in conn.execute('''SELECT card_id FROM study_events
-                WHERE lang=? AND kind='encoded' ORDER BY seq DESC LIMIT ?''', (lang, max(3, batch_size)))]
+                WHERE lang=? AND kind=? ORDER BY seq DESC LIMIT ?''',
+                (lang, 'shown' if direct else 'encoded', max(3, batch_size)))]
             if projected_recent:
                 # Read-only lookahead: newest projected encodings precede persisted ones.
                 recent = [*reversed(projected_recent), *recent][:max(3, batch_size)]
-            if not recent:
-                return cards[0]
-            ids = json.dumps(recent + [c.card_id for c in cards])
+            if not recent or len(cards) == 1:
+                return self.get_card(cards[0])
+            ids = json.dumps(recent + cards)
             lemmas = dict(conn.execute('''SELECT c.card_id,s.lemma_uid
                 FROM cards c JOIN sense_index s USING(entry_source,entry_id)
                 WHERE c.card_id IN (SELECT value FROM json_each(?))''', (ids,)))
             recent_lemmas = {lemmas[cid] for cid in recent if cid in lemmas}
-            different = [c for c in cards if lemmas.get(c.card_id) not in recent_lemmas]
+            different = [cid for cid in cards if lemmas.get(cid) not in recent_lemmas]
             # If every candidate matches a recent lemma, keep the queue moving.
             pool = different or cards
             if len(pool) == 1 or not self.relations:
-                return pool[0]
+                return self.get_card(pool[0])
             self.relations.attach(conn)
             groups = {}
             for cid, gid in conn.execute('''SELECT DISTINCT c.card_id,r.cluster_id
@@ -567,7 +621,8 @@ class BookStore:
                     (ids,)):
                 groups.setdefault(cid, set()).add(gid)
         blocked = set().union(*(groups.get(cid, ()) for cid in recent))
-        return next((c for c in pool if not blocked.intersection(groups.get(c.card_id, ()))), pool[0])
+        chosen = next((cid for cid in pool if not blocked.intersection(groups.get(cid, ()))), pool[0])
+        return self.get_card(chosen)
 
     def in_scope(self, card_id):
         with self._connect_user() as conn:

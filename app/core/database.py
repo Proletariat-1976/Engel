@@ -29,7 +29,7 @@ from app.core.models import (
     EntrySource,
     LifecycleState,
 )
-from app.paths import SEED_DB_PATH, SEEDS_DIR, USER_DB_PATH, ensure_runtime_dirs
+from app.paths import SEED_DB_PATH, SEEDS_DIR, USER_DB_PATH, ROOT_INDEX_PATH, ensure_runtime_dirs
 
 
 def utc_now_iso() -> str:
@@ -73,6 +73,7 @@ class DatabaseManager(BookStore):
         user_db_path: Path | None = None,
         seeds_dir: Path | None = None,
         relations_db_path: Path | None = None,
+        roots_db_path: Path | None = None,
     ) -> None:
         ensure_runtime_dirs()
         self.seed_db_path = seed_db_path or SEED_DB_PATH
@@ -80,9 +81,14 @@ class DatabaseManager(BookStore):
         self.seeds_dir = seeds_dir or SEEDS_DIR
         relation_name = self.user_db_path.name + '.relations.db'
         self.relations_db_path = relations_db_path or self.user_db_path.with_name(relation_name)
-        if self.relations_db_path.resolve() in (self.seed_db_path.resolve(),self.user_db_path.resolve()):
+        root_name = 'roots.db' if self.user_db_path.name in ('user.db','user_data.db') else self.user_db_path.name+'.roots.db'
+        self.roots_db_path = roots_db_path or self.user_db_path.with_name(root_name)
+        stores = (self.seed_db_path, self.user_db_path, self.relations_db_path, self.roots_db_path,
+                  self.seed_db_path.with_name('extensions.db'))
+        if len({p.resolve() for p in stores}) != len(stores):
             raise ValueError('关系库须与词典和学习档案分开存储')
         self.relations = None
+        self._roots = None
         self.seed_db_path.parent.mkdir(parents=True, exist_ok=True)
         self.user_db_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_lock = threading.RLock()
@@ -173,9 +179,24 @@ class DatabaseManager(BookStore):
     # Initialization & seed compilation
     # ------------------------------------------------------------------
 
+    @property
+    def roots(self):
+        # Profiles.database() can reopen an already initialized archive for
+        # direct reads and receipt replay without running any user migrations.
+        from app.core.root_store import RootStore
+        if self._roots is None:
+            self._roots = RootStore(self.roots_db_path, self)
+        return self._roots
+
     def init_all(self) -> None:
         from app.core.relations import RelationStore
         self.relations = RelationStore(self.relations_db_path,self)
+        self._roots = None
+        # The public edition gets its index from wordbooks. Still create roots.db
+        # for standalone updates and restores, and never discard an existing index.
+        roots = self.roots
+        if ROOT_INDEX_PATH.is_file():
+            roots.ensure_builtin(ROOT_INDEX_PATH)
         with self._connect_user(write=True) as conn:
             version = migrations.begin(conn, self.user_db_path)
             migrations.execute_ddl(conn,
@@ -645,9 +666,11 @@ class DatabaseManager(BookStore):
         source = entry.provenance.get('book_uid')
         hide_legacy = bool(groups) or (store and source and (entry.sense_synonyms or entry.confusables)
                                       and store.has_source(source))
+        root_data = self.roots.for_entry(entry.sense_uid, entry.lang, usage_id) if entry.sense_uid else {}
         return dict(relation_groups=self.relation_display_groups(entry, usage_id, groups=groups, dictionary=dictionary),
                     sense_synonyms={} if hide_legacy else entry.sense_synonyms,
-                    confusables={} if hide_legacy else entry.confusables)
+                    confusables={} if hide_legacy else entry.confusables,
+                    root_data=root_data)
 
     def find_by_sense_uid(self, lang: str, sense_uid: str) -> EntryItem | None:
         with self._connect_user() as conn:

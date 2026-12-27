@@ -4,6 +4,7 @@ from __future__ import annotations
 from app.core.relation_grading import apply_relations, equivalent_tag
 from app.core.usages import bridge_gloss, cue_gloss
 from app.plugins.base import compute_blank_word_counts, synonym_retry
+from app.plugins.german import noun_prompt
 from app.plugins.registry import registry
 
 GROUP = 6
@@ -24,7 +25,7 @@ def prompt(db, entry, ctx, requested):
     return dict(sentence=ctx.sentence, pos=entry.pos, lang=entry.lang, cue=actual, cue_lang=lang,
                 gloss=cue_gloss(entry, gloss) + (f'（{tag}）' if tag else ''),
                 blanks=ctx.sentence.count('___'), counts=compute_blank_word_counts(ctx.blank_answers or [ctx.target_form]),
-                feedback=None, message='')
+                tense_hint=noun_prompt(entry.lang, ctx.tense_hint), feedback=None, message='')
 
 
 def evaluate(db, q, entry, ctx, answers, give_up):

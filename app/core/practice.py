@@ -15,13 +15,15 @@ from app.core.models import CardRecord, ContextItem, EntryItem
 from app.core.relation_grading import apply_relations
 from app.core.usages import bridge_gloss, bridge_only, for_context, cue_gloss
 from app.plugins.base import synonym_retry
+from app.plugins.german import noun_prompt
 from app.plugins.registry import registry
 
 
 class PracticeRequest(BaseModel):
     lang: str
     book_id: str = ''  # empty means the union of the current training selections
-    scope: Literal['studied', 'all'] = 'studied'
+    scope: Literal['studied', 'all', 'family'] = 'studied'
+    root_id: str = Field('', max_length=256)
     mode: Literal['zh', 'l2', 'bare', 'forms'] = 'l2'
     count: int = Field(10, ge=1, le=50)
 
@@ -32,7 +34,7 @@ class PracticeRef(BaseModel):
 
 
 class PracticeAction(PracticeRef):
-    action: Literal['hint', 'answer', 'reveal']
+    action: Literal['hint', 'answer', 'reveal', 'preview']
     answers: list[str] = Field(default_factory=list)
 
 
@@ -43,6 +45,7 @@ class Question:
     mode: str
     attempts: int = 0
     synonym_streak: int = 0
+    can_preview: bool = False
 
     def cue(self, hint_level=0):
         entry = self.entry
@@ -84,6 +87,8 @@ class Question:
                       parts=cue.sentence_parts, blanks=cue.blank_count, counts=cue.blank_word_counts,
                       form_prompt=cue.form_prompt, labels=[f['label'] for f in cue.form_fields],
                       chars=cue.special_chars)
+        if cue.mode == 'cloze' and (label := noun_prompt(self.entry.lang, cue.tense_hint)):
+            prompt['tense_hint'] = label
         if self.entry.lang == 'en' and self.mode == 'forms':
             verb = self._display_entry()
             prompt.update(form_prompt=verb.headword, pos=verb.pos, gloss=bridge_gloss(verb),
@@ -101,6 +106,13 @@ class Question:
         return prompt
 
     def evaluate(self, req, settings, *, db=None):
+        if req.action == 'preview':
+            if not self.can_preview or self.attempts:
+                raise ValueError('当前题目不可预览。')
+            reading = self._reading(db)
+            self.can_preview = False
+            return reading
+        self.can_preview = False
         if req.action == 'hint':
             return {'skeletons': self.cue(2).skeleton_hints}
         e, ctx = self.entry, self.context
@@ -118,17 +130,20 @@ class Question:
         self.synonym_streak = synonym_retry(grade, self.synonym_streak)
         if not reveal and grade.free_retry:
             return dict(retry=True, title=grade.feedback_title, detail=grade.feedback_detail)
-        e = self._display_entry()
+        return dict(retry=False, verdict='revealed' if reveal else grade.verdict,
+                    title='已揭晓' if reveal else grade.feedback_title,
+                    detail='' if reveal else grade.feedback_detail, expected=grade.expected_answers,
+                    **self._reading(db))
+
+    def _reading(self, db):
+        e, ctx = self._display_entry(), self.context
         sentence = ctx.sentence if ctx else ''
         if ctx:
             for answer in ctx.blank_answers or [ctx.target_form]:
                 sentence = sentence.replace('___', answer, 1)
         notes = db.display_notes(e,ctx.usage_id if ctx else '') if db else dict(
             relation_groups=[], sense_synonyms=e.sense_synonyms, confusables=e.confusables)
-        return dict(retry=False, verdict='revealed' if reveal else grade.verdict,
-                    title='已揭晓' if reveal else grade.feedback_title,
-                    detail='' if reveal else grade.feedback_detail, expected=grade.expected_answers,
-                    headword=e.headword, ipa=e.ipa, pos=e.pos, gloss_zh=e.gloss_zh, gloss_l2=e.gloss_l2,
+        return dict(headword=e.headword, ipa=e.ipa, pos=e.pos, gloss_zh=e.gloss_zh, gloss_l2=e.gloss_l2,
                     gloss_bridge=bridge_gloss(e), bridge_lang=e.extra_fields.get('bridge_lang', 'zh'),
                     sentence=sentence, translation=(ctx.translation_en if e.extra_fields.get('bridge_lang') == 'en'
                                                    else ctx.translation_zh) if ctx else '',
@@ -162,10 +177,27 @@ class Practice:
                            (not books[bid]['level'] or books[bid]['level']==row['book_levels'][bid])}
                 if not allowed or not bridge_gloss(row['entry']):
                     continue
-                yield row, allowed
+                yield row, allowed, ()
             offset += len(rows)
             if not rows or offset >= total:
                 break
+
+    def _family_candidates(self, req):
+        # Resolve aliases and edge visibility in the very same way as the reader.
+        family = self.db.roots.family(req.root_id, req.lang)
+        if not family:
+            raise ValueError('找不到该语种的词根，请重新选择。')
+        usage = {m['sense_uid']: m['usage_ids'] for m in family['members']}
+        books = {b['id']: b['study_mode'] for b in self.db.book_catalog(req.lang)['books']}
+        for offset in range(0, len(usage), 256):
+            rows, _ = self.db.library_page(lang=req.lang, installed_only=True, sense_uids=usage,
+                                           offset=offset, limit=256)
+            for row in rows:
+                live = {c['card_type'] for c in row['cards'] if c['lifecycle_state'] != 'suspended'}
+                allowed = {bid for bid in row['book_ids'] if bid in books and
+                           ('recognition' if books[bid]=='recognition' else 'concept_recall') in live}
+                if allowed and bridge_gloss(row['entry']):
+                    yield row, allowed, usage[row['entry']['sense_uid']]
 
     def _sample_course(self, req):
         """Choose identities before loading full cards. Mixed/custom decks use the general path."""
@@ -251,7 +283,14 @@ class Practice:
             return questions,len(eligible),len(entries)-len(eligible)
 
     def start(self, req):
-        sampled = self._sample_course(req)
+        if req.scope == 'family':
+            if not req.root_id or req.book_id or req.mode == 'forms':
+                raise ValueError('请单独选择一个词族，使用语境、撤例句或桥接回忆。')
+            sampled = self._sample_general(req)
+        elif req.root_id:
+            raise ValueError('请选择词族练习范围。')
+        else:
+            sampled = self._sample_course(req)
         questions,available,skipped = sampled if sampled is not None else self._sample_general(req)
         prompts = [q.prompt(self.db) for q in questions]
         key = secrets.token_hex(16)
@@ -266,7 +305,9 @@ class Practice:
         plugin = registry.get(req.lang)
         questions = []
         available = skipped = 0
-        for row, allowed in self._candidates(req):
+        family = req.scope == 'family'
+        candidates = self._family_candidates(req) if family else self._candidates(req)
+        for row, allowed, usage_ids in candidates:
             data = row['entry']
             if req.mode in ('l2', 'bare') and not data['gloss_l2'].strip() and not bridge_only(data):
                 skipped += 1
@@ -278,8 +319,9 @@ class Practice:
             contexts = [c for c in data['contexts'] if c['sentence'].strip() != '___'
                         and c['sentence'].count('___') == len(c['blank_answers'] or [c['target_form']])
                         and (c['id'] not in row['scopes'] or row['scopes'][c['id']] in allowed)
-                        and (not grouped or c.get('usage_id'))]
-            if grouped and not contexts:
+                        and (not grouped or c.get('usage_id'))
+                        and (not usage_ids or c.get('usage_id') in usage_ids)]
+            if (grouped or usage_ids) and not contexts:
                 skipped += 1
                 continue
             # Reservoir sampling: every eligible sense has the same chance across pages.
@@ -288,11 +330,11 @@ class Practice:
             if i >= req.count:
                 continue
             # A grouped bare prompt still needs a scoped example to select one reading.
-            chosen = self._random.choice(contexts) if contexts and (grouped or req.mode in ('zh', 'l2')) else None
+            chosen = self._random.choice(contexts) if contexts and (grouped or usage_ids or req.mode in ('zh', 'l2')) else None
             entry = EntryItem.model_validate({**data, 'contexts': [chosen] if chosen else []})
             ctx = entry.contexts[0] if chosen else None
             entry = for_context(entry, ctx)
-            question = Question(entry, ctx, req.mode)
+            question = Question(entry, ctx, req.mode, can_preview=family)
             if i < len(questions):
                 questions[i] = question
             else:
@@ -305,6 +347,14 @@ class Practice:
         if req.index >= len(questions):
             raise ValueError('练习已失效，请重新开始。')
         return questions[req.index]
+
+    def lookup_guard(self, req, lang):
+        from app.core.lookup import hidden_forms
+        with self._lock:
+            question = self._question(req)
+            if question.entry.lang != lang:
+                raise ValueError('练习语种已变化')
+            return hidden_forms(question.entry, question.context)
 
     def audio_target(self, req):
         # Keep the spelling server-side and release the lock before synthesis.

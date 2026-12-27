@@ -1,5 +1,14 @@
 import { displayGloss, displayTranslation, esc } from './catalog.js';
 import { api } from './api.js';
+import { rootLinks, cognateLinks } from './roots.js';
+
+// Keep the requested form next to the definition, separate from typing instructions.
+export function formHint(hint) {
+  if (!hint) return '';
+  const noun = /^(单数|复数)(第[一二三四]格)?冠词\s*\+\s*名词$/u.exec(hint);
+  const label = noun ? [noun[1], noun[2], '冠词 + 名词'].filter(Boolean).join(' · ') : hint;
+  return `<strong class="cue-form" id="cue-form">${esc(label)}</strong>`;
+}
 
 const row = (label, value) => value ? `<div class="note-row"><dt>${label}</dt><dd>${value}</dd></div>` : '';
 const words = values => (Array.isArray(values) ? values : [values])
@@ -42,18 +51,20 @@ export function bindComparisons(openModal,sound,lang,notify) {
     const live = ()=>seq===request && button.isConnected && (!sheet?.closest('dialog') || sheet.closest('dialog').open);
     button.setAttribute('aria-busy','true');
     try {
-      const [{items},catalog] = await Promise.all([api.listEntries({lang:lang(),sense}),api.books(lang())]);
+      const targetLang = button.dataset.lang || sheet?.dataset.lang || button.closest('[data-family-lang]')?.dataset.familyLang || lang();
+      const installedOnly = button.matches('.root-sense,.root-learned,.root-link');
+      const [{items},catalog] = await Promise.all([api.listEntries({lang:targetLang,sense,installedOnly}),api.books(targetLang)]);
       if (!live()) return;
       const item = items.find(i=>i.entry.sense_uid===sense);
-      if (!item) return notify('该词已不在当前学习范围内');
-      if (sheet) sheet.dispatchEvent(new CustomEvent('related-entry',{detail:{item,usage:button.dataset.targetUsage}}));
+      if (!item) return notify(installedOnly ? '已安装的词书中找不到这个义项' : '该词已不在当前学习范围内');
+      if (sheet && sheet.dataset.lang===targetLang) sheet.dispatchEvent(new CustomEvent('related-entry',{detail:{item,usage:button.dataset.targetUsage}}));
       else showEntry(item,catalog.books,openModal,sound);
     } catch { if(live()) notify('暂时无法打开这张词卡'); }
     finally {button.removeAttribute('aria-busy');}
   });
 }
 
-export function readingNotes(info) {
+export function readingNotes(info, expand=false) {
   const family = info.family_notes || info.extra_fields?.family_notes;
   const related = Array.isArray(family) ? family.filter(n => n?.word).map(n =>
     `<span><b>${esc(n.word)}</b>　${words([n.ipa, n.pos, n.meaning])}<br>${esc(n.example)}<br>${esc(displayTranslation(n))}</span>`
@@ -73,14 +84,15 @@ export function readingNotes(info) {
   const separable = info.separable ?? info.morphology?.separable;
   const prefix = info.prefix || info.morphology?.prefix;
   const friends = relations(info.false_friends || info.extra_fields?.false_friends);
-  const content = row('母词根', rootNote) + row('可分动词', separable ? (prefix ? `${esc(prefix)}-` : '可分') : '') +
-    row('<strong style="color:var(--warn)">假朋友</strong>', friends) + row('同源词', words(info.cognates)) +
+  const cognates = [words(info.cognates), cognateLinks(info.root_data)].filter(Boolean).join('　·　');
+  const content = row('词根', rootLinks(info.root_data, expand, info.extra_fields?.usages || usages)) + row('母词根', rootNote) + row('可分动词', separable ? (prefix ? `${esc(prefix)}-` : '可分') : '') +
+    row('<strong style="color:var(--warn)">假朋友</strong>', friends) + row('同源词', cognates) +
     row('等价拼写', words(variants)) + row('用法', readings) + row('同词族随学', related) + row('复数', words(info.plural)) + row('常用搭配', words(info.collocations)) +
     row('近义表达', relations(info.sense_synonyms)) + row('易混辨析', relations(info.confusables));
   return (content ? `<dl class="reading-notes">${content}</dl>` : '') + comparison(info.relation_groups);
 }
 
-function forms(m) {
+export function forms(m) {
   const keys = {base:'原形', past:'过去式', past_participle:'过去分词', present_participle:'现在分词',
     third_person:'第三人称单数', gender:'冠词', lemma:'原形', plural:'复数', comparative:'比较级', superlative:'最高级', pres_3sg:'现在时',
     praeteritum:'过去时', perfekt_aux:'完成时助动词', partizip_ii:'第二分词', prefix:'前缀', case_gov:'支配格'};
@@ -180,8 +192,8 @@ async function loadForecast(sheet, item) {
   } catch {panel.textContent='记忆预测暂不可用。';}
 }
 
-function entryNotes(entry, rootFamily = entry.root_family) {
-  return readingNotes({...entry, root_family:rootFamily, usages:[], collocations:entry.morphology?.collocations,
+function entryNotes(entry, rootFamily = entry.root_family, rootData = entry.root_data) {
+  return readingNotes({...entry, root_family:rootFamily, root_data:rootData, usages:[], collocations:entry.morphology?.collocations,
     ...(entry.sense_uid ? {sense_synonyms:{}, confusables:{}} : {})});
 }
 
@@ -267,6 +279,7 @@ export function mountEntry(sheet, initial, books, sound, {dictionary=true, actio
     selected = item;
     const seq = ++generation;
     const e = item.entry, examples = examplesFor(item,books);
+    sheet.dataset.lang = e.lang;
     sheet.innerHTML = entrySheet(item,books,examples);
     sound.stopSpeech();
     sheet.querySelector('[data-voice-slot]').innerHTML = sound.voicePicker(e.lang);
@@ -279,10 +292,10 @@ export function mountEntry(sheet, initial, books, sound, {dictionary=true, actio
       trail.querySelector('[data-first]')?.addEventListener('click',()=>{history.length=0;render(initial);});
     } else trail.textContent = `${sheet.querySelectorAll('[data-usage]').length} 个用法`;
     const panel = sheet.querySelector('[data-comparison]');
-    if (e.sense_uid) api.entryRelations(e.entry_source,e.id,dictionary).then(({groups,root_family,sense_synonyms,confusables})=>{
+    if (e.sense_uid) api.entryRelations(e.entry_source,e.id,dictionary).then(({groups,root_family,root_data,sense_synonyms,confusables})=>{
       if (!panel.isConnected) return;
       placeComparisons(sheet, groups, {sense_synonyms,confusables});
-      if (root_family) sheet.querySelector('[data-entry-notes]').innerHTML = entryNotes(e, root_family);
+      if (root_family || root_data) sheet.querySelector('[data-entry-notes]').innerHTML = entryNotes(e, root_family, root_data);
     }).catch(()=>{if(panel.isConnected) panel.textContent='同组辨析暂时无法读取';});
     loadForecast(sheet,item);
     const scroller = dialog || sheet.parentElement;

@@ -152,20 +152,62 @@ def test_history_cannot_bypass_forms_or_confusables_but_lock_can(store):
         assert decide(store,target,candidate,sentence,fingerprint='s').verdict=='valid_synonym'
 
 
-def test_near_intersection_is_by_member_identity_and_selection(store):
+def test_near_unbound_union_and_explicit_subgroup_selection(store):
     a = group('start','begin','launch',cid='a')
     b = group('start','begin','commence',cid='b')
     store.import_book('z','1',[b,a])
-    assert decide(store,'start','launch').verdict!='valid_synonym'
+    assert decide(store,'start','launch').verdict=='valid_synonym'
+    assert decide(store,'start','commence').verdict=='valid_synonym'
     assert decide(store,'start','begin').verdict=='valid_synonym'
     assert decide(store,'start','launch',subgroup_id='a').verdict=='valid_synonym'
+    assert decide(store,'start','commence',subgroup_id='a').verdict!='valid_synonym'
+    assert decide(store,'start','begin',subgroup_id='a').verdict=='valid_synonym'
+    assert decide(store,'start','commence',subgroup_id='b').verdict=='valid_synonym'
     assert decide(store,'start','launch',subgroup_id='b').verdict!='valid_synonym'
+    assert decide(store,'start','begin',subgroup_id='b').verdict=='valid_synonym'
     assert decide(store,'start','begin',subgroup_id='missing').verdict!='valid_synonym'
     store.set_legacy_state('s','launch','confirmed_allow')
     assert decide(store,'start','launch',fingerprint='s').verdict=='valid_synonym'
-    b['members'][1]['member_ref']['usage_id']='u2'
-    store.import_book('z','2',[a,b])
-    assert decide(store,'start','begin').verdict!='valid_synonym'
+
+
+def test_pairwise_and_cross_book_multi_near_subgroups(store):
+    g1 = group('stack','heap',cid='stack-heap')
+    g1['members'][0]['pos'] = g1['members'][1]['pos'] = 'noun'
+    g1['members'][0]['profile'] = '常指叠成一摞的书信等'
+    g1['members'][1]['profile'] = '口语里常用来表示数量多'
+    g2 = group('stack','pile',cid='stack-pile')
+    g2['members'][0]['pos'] = g2['members'][1]['pos'] = 'noun'
+    g2['members'][0]['profile'] = '常指叠成一摞的书信等'
+    g2['members'][1]['profile'] = '指堆在一起的东西'
+    store.import_book('b2','1',[g1])
+    store.import_book('a2','1',[g2])
+
+    sent = 'She wrote down ___ of useful notes during the summer science camp.'
+    r_heaps = derive(store,member_ref=ref('stack'),candidate='heaps',target='stacks',sentence=sent,lang='en',pos='noun')
+    assert r_heaps.verdict=='valid_synonym' and r_heaps.cluster_id=='stack-heap'
+    assert r_heaps.candidate_profile=='口语里常用来表示数量多'
+    assert r_heaps.target_profile=='常指叠成一摞的书信等'
+
+    r_piles = derive(store,member_ref=ref('stack'),candidate='piles',target='stacks',sentence=sent,lang='en',pos='noun')
+    assert r_piles.verdict=='valid_synonym' and r_piles.cluster_id=='stack-pile'
+    assert r_piles.candidate_profile=='指堆在一起的东西'
+
+    r_sg = derive(store,member_ref=ref('stack'),candidate='heap',target='stacks',sentence=sent,lang='en',pos='noun')
+    assert r_sg.verdict=='miss' and r_sg.relation=='form_conflict'
+
+    strict = group('stack','stalk',cid='stack-stalk',kind='confusable')
+    store.import_book('c1','1',[strict])
+    assert derive(store,member_ref=ref('stack'),candidate='stalk',target='stacks',sentence=sent,lang='en',pos='noun').verdict=='miss'
+
+    cond_a = group('wait','hold',cid='cond-for')
+    cond_a['condition_rules'] = {'required_preposition':'for'}
+    cond_b = group('wait','hold',cid='cond-with')
+    cond_b['condition_rules'] = {'required_preposition':'with'}
+    store.import_book('cond','1',[cond_a,cond_b])
+    r_cond = decide(store,'wait','hold','We ___ for his reply.',pos='v.')
+    assert r_cond.verdict=='valid_synonym' and r_cond.cluster_id=='cond-for'
+    r_cond_miss = decide(store,'wait','hold','We ___ about his reply.',pos='v.')
+    assert r_cond_miss.verdict=='miss'
 
 
 def install(tmp_path, groups, *, name='test', sentence='Try the ___.', **ctx):
@@ -283,6 +325,75 @@ def test_german_ascii_is_opt_in_for_edges_and_locks(store):
     assert derive(store,**kw,fingerprint='fp').verdict=='unknown'
 
 
+def test_german_homographic_senses_do_not_mislabel_bad_inflection(store):
+    from types import SimpleNamespace
+    from app.core.models import AppSettings, ContextItem, EntryItem
+    from app.core.relation_grading import apply_relations
+    from app.plugins.german import GermanPlugin
+
+    dish = dict(sense_uid='lr:de:a2:gericht-dish',usage_id='main')
+    court = dict(sense_uid='lr:de:b1:gericht-court',usage_id='main')
+    members = [
+        dict(anchor='court',member_ref=court,headword='das Gericht',pos='noun',
+             morphology={'gender':'das','lemma':'Gericht','plural':'Gerichte'},
+             profile='法官依据法律作出裁决的机关'),
+        dict(anchor='dish',member_ref=dish,headword='das Gericht',pos='noun',
+             morphology={'gender':'das','lemma':'Gericht','plural':'Gerichte'},
+             profile='餐桌上端出来的已做好菜肴'),
+    ]
+    store.import_book('de-homographs','1',[dict(
+        cluster_id='de:gericht-homographs',lang='de',kind='Subgroup',condition='同形异义',
+        members=members,relations=[{'from':'court','to':'dish','type':'confusable'}]
+    )])
+    entry = EntryItem(id='dish',lang='de',headword='das Gericht',pos='noun',
+                      sense_uid=dish['sense_uid'],morphology=members[1]['morphology'],
+                      extra_fields={'bridge_lang':'en','gloss_policy':'bridge_only',
+                                    'usages':[dict(id='main',pos='noun',gloss_en='prepared dish',
+                                                   gloss_zh='',gloss_l2='')]})
+    ctx = ContextItem(id='menu',entry_id=entry.id,usage_id='main',target_form='die Gerichte',
+                      sentence='Auf der Karte stehen ___ aus dem Süden.')
+    answers, settings = ['das Gerichte'], AppSettings()
+    grade = GermanPlugin().grade(answers,entry,ctx,'concept_recall',settings)
+    hit = apply_relations(SimpleNamespace(relations=store),grade,entry,ctx,answers,settings,bare=False)
+    assert hit.verdict == 'form_slip' and hit.suggested_rating == 2 and hit.require_retype
+    assert 'gender_error' in hit.diagnostics and '法官' not in hit.feedback_detail
+
+
+def test_german_homograph_guard_keeps_different_headword_confusables(store):
+    lake = dict(sense_uid='de:see-lake',usage_id='u1')
+    sea = dict(sense_uid='de:see-sea',usage_id='u1')
+    members = [
+        dict(anchor='lake',member_ref=lake,headword='der See',pos='noun',
+             morphology={'gender':'der','lemma':'See','plural':'Seen'},profile='内陆湖泊'),
+        dict(anchor='sea',member_ref=sea,headword='die See',pos='noun',
+             morphology={'gender':'die','lemma':'See','plural':'Seen'},profile='广阔海洋'),
+    ]
+    store.import_book('de-see','1',[dict(
+        cluster_id='de:see',lang='de',kind='Subgroup',condition='湖泊与海洋',members=members,
+        relations=[{'from':'lake','to':'sea','type':'confusable'}]
+    )])
+    hit = derive(store,member_ref=lake,target='der See',candidate='die See',
+                 sentence='Dort ist ___.',lang='de',
+                 target_morph=members[0]['morphology'],pos='noun')
+    assert hit.verdict=='miss' and hit.relation=='confusable'
+    for answer in ('See', 'das See'):
+        assert derive(store,member_ref=lake,target='der See',candidate=answer,
+                      sentence='Dort ist ___.',lang='de').verdict=='unknown'
+
+
+def test_german_prefixless_answer_does_not_identify_separable_verb(store):
+    g = group('halten','einhalten',kind='confusable')
+    g['lang'] = 'de'
+    g['members'][0].update(pos='verb',morphology=dict(infinitive='halten',pres_3sg='hält'))
+    g['members'][1].update(pos='verb',morphology=dict(infinitive='einhalten',prefix='ein',pres_3sg='hält ein'))
+    store.import_book('de','1',[g])
+    kw = dict(member_ref=ref('halten'),target='hielt',sentence='Der Bus ___ hier.',lang='de')
+    for answer in ('halten','hält'):
+        assert derive(store,candidate=answer,**kw).verdict=='unknown'
+    for answer in ('einhalten','hält ein'):
+        assert derive(store,candidate=answer,**kw).relation=='confusable'
+
+
 def test_binding_cannot_bypass_independent_strict_pair(store):
     store.import_book('a','1',[group('test','trial',cid='selected'),
                                group('test','trial',cid='strict',kind='confusable')])
@@ -305,11 +416,13 @@ def test_revised_bare_policy_is_shared_by_both_paths(tmp_path):
 def test_rebind_retires_only_the_old_slots_lock(tmp_path):
     db,_,ctx,_ = install(tmp_path,[group('test','exam',cid='a'),group('test','trial',cid='b')],subgroup_id='a')
     fp = db.relations.checks_for(ctx.id)[0]['context_fingerprint']
-    db.relations.put_lock(fp,'Trial','allow')
-    assert practice(db,'trial')['retry']
+    db.relations.put_lock(fp,'Other','allow')
+    assert practice(db,'other')['retry']
+    assert not practice(db,'trial')['retry']
     db.revise_context(ctx.id,{'subgroup_id':''})
     assert db.relations.pending_locks()[0]['context_fingerprint']==fp
-    assert not practice(db,'trial')['retry']
+    assert not practice(db,'other')['retry']
+    assert practice(db,'trial')['retry']
 
 
 @pytest.mark.parametrize('tag,visible',[('美式',True),('test',False),('exam',False),('不能显示太长的提示标签',False)])

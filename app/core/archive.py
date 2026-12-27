@@ -14,6 +14,7 @@ from app.core.database import utc_now_iso
 from app.core.migrations import SCHEMA_VERSION
 from app.core.models import AppSettings
 from app.core.relation_store import PORTABLE_TABLES
+from app.core.root_store import TABLES as ROOT_TABLES
 from app.core.training import encode
 
 LIMIT = 512 << 20
@@ -31,6 +32,7 @@ TABLES = {
     'seed': ('lexicon_meta','entries','contexts'),
     'dictionary': ('packs','senses'),
     'relations': PORTABLE_TABLES,
+    'roots': ROOT_TABLES,
 }
 
 
@@ -38,7 +40,8 @@ def connections(stack,db,writing=False):
     handles = {'user':stack.enter_context(db._connect_user(write=writing)),
                'seed':stack.enter_context(db._connect_seed(write=writing)),
                'dictionary':stack.enter_context(extensions(db)._connect()),
-               'relations':stack.enter_context(db.relations._connect())}
+               'relations':stack.enter_context(db.relations._connect()),
+               'roots':stack.enter_context(db.roots._connect())}
     for c in handles.values():
         c.execute('BEGIN IMMEDIATE' if writing else 'BEGIN')
         if writing:
@@ -105,6 +108,8 @@ def _restore_tables(db,z):
         schema['user'] = tuple(t for t in schema['user'] if t not in PLACEMENT_TABLES)
     if not any(n.startswith('relations/') for n in z.namelist()):
         del schema['relations']
+    if not any(n.startswith('roots/') for n in z.namelist()):
+        del schema['roots']
     expected = {f'{g}/{t}.jsonl' for g,tables in schema.items() for t in tables}
     if (len(z.infolist())!=len(expected)+1 or set(z.namelist())!=expected|{'manifest.json'}
             or set(meta['files'])!=expected):

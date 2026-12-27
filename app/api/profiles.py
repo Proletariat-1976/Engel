@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+from collections import Counter
 from contextlib import contextmanager
 from tempfile import SpooledTemporaryFile
 
@@ -20,15 +22,30 @@ class ProfileInput(BaseModel):
     kind: str = 'longterm'
 
 
+class ProfileDeletion(BaseModel):
+    confirm_name: str
+
+
 class Router:
     def __init__(self, app, host):
         self.app, self.host = app, host
 
     async def __call__(self, scope, receive, send):
         # In-flight requests finish against their original database, never a new one.
-        current = self.host.current
-        target = self.app if current is self.host.first or scope['type']!='http' else current
-        await target(scope,receive,send)
+        if scope['type'] != 'http':
+            return await self.app(scope, receive, send)
+        with self.host.request_lock:
+            current = self.host.current
+            key = current.state.profile_id
+            self.host.in_flight[key] += 1
+        try:
+            target = self.app if current is self.host.first else current
+            await target(scope, receive, send)
+        finally:
+            with self.host.request_lock:
+                self.host.in_flight[key] -= 1
+                if not self.host.in_flight[key]:
+                    del self.host.in_flight[key]
 
 
 @contextmanager
@@ -46,6 +63,8 @@ class Desktop:
         self.store = Profiles(original)
         self.factory = factory
         self.frontend = frontend
+        self.request_lock = threading.Lock()
+        self.in_flight = Counter()
         self.audio = { 'experiment': audio or AudioManager(cache_dir=original.user_db_path.parent/'audio_cache') }
         self.first = self.current = self.build(self.store.current()['id'],token)
         self.first.add_middleware(Router,host=self)
@@ -76,8 +95,23 @@ class Desktop:
                 if target!=key:
                     new = self.build(target)
                     self.store.activate(target)
-                    self.current = new
+                    with self.request_lock:
+                        self.current = new
                 return {'current':target}
+
+        @app.delete('/api/profiles/{target}')
+        def delete(target: str, req: ProfileDeletion):
+            with self.store.lock, errors():
+                if self.current is not app:
+                    raise HTTPException(409, '当前档案已切换，请刷新页面')
+                if target == key:
+                    raise HTTPException(400, '不能删除当前档案，请先切换到要保留的档案')
+                with self.request_lock:
+                    if self.in_flight[target]:
+                        raise HTTPException(409, '该档案仍有操作未完成，请稍后重试')
+                result = self.store.delete(target, req.confirm_name, current=key)
+                self.audio.pop(target, None)
+                return result
 
         @app.get('/api/profiles/backup')
         def backup():

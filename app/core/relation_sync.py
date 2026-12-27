@@ -44,7 +44,7 @@ def _contexts(db, c, entry):
 
 
 def recheck(db, c, group, contexts=None):
-    from app.core.relations import project
+    from app.core.relations import _allows_bound_sentence, _pairs, project
     contexts = {} if contexts is None else contexts
     checks = []
     for target in group['members']:
@@ -57,14 +57,18 @@ def recheck(db, c, group, contexts=None):
         for ctx in contexts[uid]:
             if ctx.sentence == '___' or (ctx.usage_id or 'default') != ref['usage_id']:
                 continue
-            if ctx.subgroup_id and ctx.subgroup_id != group['cluster_id']:
+            bound_elsewhere = ctx.subgroup_id and ctx.subgroup_id != group['cluster_id']
+            if bound_elsewhere and group['lang'] != 'de':
                 continue
             fp = context_fingerprint(ctx.sentence,ctx.target_form,ctx.usage_id,
                                      sense_uid=uid,blank_answers=ctx.blank_answers,subgroup_id=ctx.subgroup_id)
             for other in group['members']:
                 if other is target:
                     continue
-                candidate,check = project(group,target,other,ctx.sentence,ctx.target_form)
+                relation = next(_pairs(group,target,other,ctx.target_form),None)
+                if bound_elsewhere and (not relation or not _allows_bound_sentence(relation,ctx.sentence)):
+                    continue
+                candidate,check = project(group,target,other,ctx.sentence,ctx.target_form,relation_pair=relation)
                 checks.append((group['cluster_id'],ctx.id,member_key(other['member_ref']),fp,candidate,
                                check.verdict,check.reason))
     c.executemany('INSERT INTO net_checks VALUES(?,?,?,?,?,?,?)',checks)

@@ -381,6 +381,22 @@ def _replace_fields(conn, match, changes):
     relation_sync.baseline(conn,match)
 
 
+def _revision_source(conn, target, course, incoming, local):
+    origin = local.get('provenance', {})
+    if origin.get('book_uid'):
+        return origin['book_uid'] == course
+    # Editorial books retain the row's upstream citation instead of a book_uid.
+    # Require both the same citation and an existing course-owned example.
+    if (origin.get('kind') != 'editorial' or not origin.get('source_id')
+            or not origin.get('name') or origin != incoming.get('provenance')):
+        return False
+    return conn.execute('''SELECT 1 FROM book_contexts b JOIN context_meta n USING(context_id)
+        WHERE b.entry_source='custom' AND b.entry_id=? AND b.book_id=?
+        AND json_extract(n.payload,'$._course')=? AND json_extract(n.payload,'$._baseline') IS NOT NULL
+        AND NOT coalesce(json_extract(n.payload,'$._retired'),0) LIMIT 1''',
+        (local['id'], target, course)).fetchone() is not None
+
+
 def _field_revision(conn, target, course, incoming, local):
     changes = {k: incoming[k] for k in REVISION_FIELDS if k in incoming and incoming[k] != local.get(k)}
     if not changes:
@@ -392,17 +408,37 @@ def _field_revision(conn, target, course, incoming, local):
     def bindings(e):
         return {u['id']:u['pos'] for u in e.get('extra_fields',{}).get('usages', [])}
     if (not _same_course(conn, target, course, local) or [r[0] for r in owners] != [target]
-            or local.get('provenance', {}).get('book_uid') != course or not baseline or baseline[1]
-            or baseline[0] != relation_sync.entry_hash(local)
+            or not _revision_source(conn, target, course, incoming, local) or not baseline
             or (changes.keys() & {'extra_fields'} and bindings(incoming)!=bindings(local))
             or conn.execute('''SELECT 1 FROM study_turns JOIN cards USING(card_id)
                 WHERE entry_source=? AND entry_id=?''', (local['entry_source'], local['id'])).fetchone()):
         return {}, '修订字段保留本地值（义项共享、已编辑、正在作答、用法结构改变或来源无法确认）'
+    if baseline[1]:
+        # Explicitly edited definitions take precedence. Keep structural changes
+        # visible to the normal identity/usage checks, even on an edited card.
+        def without_glosses(item):
+            extra = {k:v for k,v in item.get('extra_fields', {}).items() if k != 'gloss_en'}
+            return {**extra, 'usages': [{k:v for k,v in u.items() if k not in ('gloss_zh','gloss_l2','gloss_en')}
+                                        for u in extra.get('usages', [])]}
+        if without_glosses(local) == without_glosses(incoming):
+            for k in changes:
+                incoming[k] = local[k]
+        return {}, '已手动编辑，修订字段保留本地值'
+    if baseline[0] != relation_sync.entry_hash(local):
+        return {}, '修订字段保留本地值（原始记录已变化）'
     usages.validate({**local, **changes, 'contexts':incoming.get('contexts', [])})
     return changes, ''
 
 
+def _roots_only(decoded):
+    return bool(decoded and len(decoded)>3 and decoded[3] and not decoded[1] and not decoded[2])
+
+
 def _import_target(db, conn, lang, book_id, decoded, *, install=False):
+    # A standalone index has no book membership. Keep the ordinary fallback
+    # for the UI's return link without creating or restoring a recognition book.
+    if _roots_only(decoded):
+        return db.target_book(conn, lang), 'recall'
     if decoded is None:
         target = db.target_book(conn, lang, book_id)
         return target, db.book_mode(conn, target)
@@ -489,6 +525,11 @@ def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading
         db.relations.attach(conn)
         if len(decoded)>2 and decoded[2]:
             digest.update(_json(decoded[2]).encode())
+        if len(decoded)>3 and decoded[3]:
+            package = decoded[3]
+            digest.update(_json(package).encode())
+            result['root_summary'] = dict(nodes=len(package['roots']), edges=len(package['entry_roots']),
+                                          cognates=len(package.get('cognates', [])), only=_roots_only(decoded))
         for row in conn.execute('''SELECT cluster_id,payload FROM net_sources
                 WHERE local_id=? AND source_uid=? ORDER BY cluster_id''',(target,meta.get('book_uid'))):
             digest.update(_json(list(row)).encode())
@@ -878,6 +919,7 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
         meta = result['metadata']
         if mode == 'recognition' and decoded is not None:
             _import_target(db, conn, default_lang, book_id, decoded, install=True)
+        accepted = set()
         for i, (e, (options, revision, fields)) in enumerate(zip(result['entries'], plans)):
             if e['_blocked']:
                 if selections.get(str(i)):
@@ -939,6 +981,8 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
                 pending += int(not entry_gloss(match, mode))
                 words.append(match['headword'])
                 refs.append(match['sense_uid'])
+                if e.get('sense_uid'):
+                    accepted.add(e['sense_uid'])
         if refs:
             saved = _book_holdouts(conn, target) if mode == 'recall' else {}
             if saved:
@@ -956,17 +1000,23 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
                          blocked_count=result['blocked_count'], retired_examples=retired, restored_examples=restored)
             conn.execute('INSERT INTO import_batches VALUES(?,?,?)',
                          (uuid.uuid4().hex, datetime.now(timezone.utc).isoformat(), _json(batch)))
-        if mode == 'recognition':
+        if mode == 'recognition' or result.get('root_summary', {}).get('only'):
             pass
         elif decoded is not None and meta.get('book_uid') and (refs or not result['entries']):
             groups = decoded[2] if len(decoded)>2 else []
             if any(g.get('lang') != default_lang for g in groups):
                 raise ValueError('关系组语种与词书不符')
             excluded = {e['sense_uid'] for e in result['entries'] if e.get('sense_uid')} - set(refs)
-            db.relations.import_book(meta['book_uid'],meta.get('version','1'),groups,local_id=target,
-                                     conn=conn,touched=refs,excluded=excluded)
+            network = db.relations.import_book(meta['book_uid'],meta.get('version','1'),groups,local_id=target,
+                                               conn=conn,touched=refs,excluded=excluded)
+            deferred = network.get('deferred_headwords')
+            if deferred:
+                result['warnings'].append(dict(headword_hint='、'.join(deferred[:3]),
+                    reason=f'已安装的其他词书中有 {len(deferred)} 个词缺少对应用法。相关跨册关系已保留，补齐用法后自动生效。'))
         elif refs:
             db.relations.refresh(conn,refs)
+        if decoded and len(decoded)>3 and decoded[3] and (refs or not result['entries']):
+            db.roots.import_package(decoded[3], conn=conn, accepted=accepted if result['entries'] else None)
     return dict(ok=True, book_id=target, imported_count=len(created), created_ids=created, linked_count=linked, added_examples=added,
                 blocked_count=result['blocked_count'], retired_examples=retired, restored_examples=restored,
                 warnings=result['warnings'],

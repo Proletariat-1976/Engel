@@ -213,11 +213,14 @@ def _portable_clusters(clusters, lang):
         if group['lang'] != lang:
             raise ValueError('关系组语种与词书不符')
         item = _pick(group, ('cluster_id','source_book_uid','version','lang','kind','title','family_id',
-                             'condition','condition_rules','context_required','allow_bare'))
+                             'condition','condition_rules','context_required','allow_bare','explicit_only'))
         if 'condition_rules' in item:
             item['condition_rules'] = _extension(item['condition_rules'])
-        item['relations'] = [_pick(edge,('type','from','to','context_required','allow_bare'))
-                             for edge in group['relations']]
+        item['relations'] = [_pick(edge,('type','from','to','context_required','allow_bare',
+                                        'condition_rules','profile_from','profile_to')) for edge in group['relations']]
+        for edge in item['relations']:
+            if 'condition_rules' in edge:
+                edge['condition_rules'] = _extension(edge['condition_rules'])
         item['members'] = []
         for member in group['members']:
             m = _pick(member, ('anchor','headword','pos','ipa','profile','cue_tag','cefr_level','morphology'))
@@ -229,7 +232,8 @@ def _portable_clusters(clusters, lang):
     return output
 
 
-def encode_book(metadata: dict, entries: list[dict], clusters: list[dict] | None = None) -> bytes:
+def encode_book(metadata: dict, entries: list[dict], clusters: list[dict] | None = None,
+                roots: dict | None = None) -> bytes:
     meta = _metadata(metadata)
     recognition = meta.get('study_mode') == 'recognition'
     if recognition and clusters is not None:
@@ -255,6 +259,11 @@ def encode_book(metadata: dict, entries: list[dict], clusters: list[dict] | None
     if clusters is not None:
         manifest_obj['clusters'] = _portable_clusters(clusters,meta['lang'])
         manifest_obj['clusters_sha256'] = hashlib.sha256(_json(manifest_obj['clusters'])).hexdigest()
+    if roots is not None:
+        from app.core.root_store import validate_package
+        roots = validate_package(roots, meta['lang'])
+        manifest_obj['roots'] = roots
+        manifest_obj['roots_sha256'] = hashlib.sha256(_json(roots)).hexdigest()
     manifest = _json(manifest_obj)
     if len(manifest) > _MAX_MANIFEST:
         raise ValueError('词书头过大')
@@ -267,7 +276,7 @@ def encode_book(metadata: dict, entries: list[dict], clusters: list[dict] | None
     return output.getvalue()
 
 
-def _decode(archive: zipfile.ZipFile) -> tuple[dict, list[dict], list[dict]]:
+def _decode(archive: zipfile.ZipFile) -> tuple[dict, list[dict], list[dict], dict | None]:
     members = archive.infolist()
     if len(members) != len(_MEMBERS) or {m.orig_filename for m in members} != _MEMBERS.keys():
         raise ValueError('词书包缺少必要文件，或包含重复、额外文件')
@@ -290,6 +299,12 @@ def _decode(archive: zipfile.ZipFile) -> tuple[dict, list[dict], list[dict]]:
     if 'clusters' in manifest or 'clusters_sha256' in manifest:
         if hashlib.sha256(_json(manifest.get('clusters'))).hexdigest() != manifest.get('clusters_sha256'):
             raise ValueError('词书关系网校验失败')
+    roots = manifest.get('roots')
+    if 'roots' in manifest or 'roots_sha256' in manifest:
+        if roots is None or hashlib.sha256(_json(roots)).hexdigest() != manifest.get('roots_sha256'):
+            raise ValueError('词根包校验失败')
+        from app.core.root_store import validate_package
+        roots = validate_package(roots, meta['lang'])
     try:
         clusters = _portable_clusters(manifest.get('clusters', []),meta['lang'])
     except (TypeError, ValueError) as exc:
@@ -310,7 +325,7 @@ def _decode(archive: zipfile.ZipFile) -> tuple[dict, list[dict], list[dict]]:
     if len(entries) != count or digest.hexdigest() != manifest.get('entries_sha256'):
         raise ValueError('词书条数或内容校验失败')
     holdouts.check_separation(entries)
-    return meta, entries, clusters
+    return meta, entries, clusters, roots
 
 
 def decode_book(data: bytes) -> tuple[dict, list[dict]]:
@@ -320,6 +335,11 @@ def decode_book(data: bytes) -> tuple[dict, list[dict]]:
 
 def decode_book_full(data: bytes) -> tuple[dict, list[dict], list[dict]]:
     """Decode vbook plus its optional relation network; legacy V1 stays valid."""
+    return decode_book_package(data)[:3]
+
+
+def decode_book_package(data: bytes) -> tuple[dict, list[dict], list[dict], dict | None]:
+    """Decode V1 plus the optional independent root package."""
     if not isinstance(data, bytes) or len(data) > MAX_BOOK_BYTES:
         raise ValueError('词书包无效或过大')
     try:

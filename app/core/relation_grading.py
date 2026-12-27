@@ -77,7 +77,7 @@ def apply_relations(db, grade, entry, context, answers, settings, *, bare):
                     sentence=ctx.sentence if ctx else None, candidate=candidate,target=target,lang=entry.lang,
                     fingerprint=fp,subgroup_id=subgroup,legacy_allowed=registered,personal_allow=personal,
                     legacy_confusable='confusable' in grade.diagnostics,ascii_ok=ascii_ok,
-                    target_morph=entry.morphology,pos=entry.pos)
+                    target_morph=entry.morphology,pos=entry.pos,answer_slots=answers)
     if result.verdict=='unknown':
         return grade
     # Construct a fresh result: a corrected typo or morphology guess must not

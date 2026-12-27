@@ -17,6 +17,7 @@ import uvicorn
 
 from app.api.server import create_app
 from app.paths import USER_DATA_DIR, ensure_runtime_dirs
+from app.startup_trace import record_startup
 
 THEME_BG_COLORS = {
     "serika": "#323437",
@@ -89,7 +90,7 @@ def _wait_for_server(
     url: str,
     token: str,
     thread: threading.Thread,
-    timeout_sec: float = 10.0,
+    timeout_sec: float = 30.0,
 ) -> bool:
     deadline = time.monotonic() + timeout_sec
     with httpx.Client(trust_env=False, timeout=0.5) as client:
@@ -106,14 +107,28 @@ def _wait_for_server(
     return False
 
 
+def _run_server(server: uvicorn.Server, sock: socket.socket) -> None:
+    """Keep failures from the background HTTP thread visible under pythonw.exe."""
+    try:
+        server.run(sockets=[sock])
+    except BaseException:
+        USER_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        (USER_DATA_DIR / "startup_error.log").write_text(traceback.format_exc(), encoding="utf-8")
+        record_startup("HTTP server thread failed")
+        raise
+
+
 def start_background_server(
     host: str = "127.0.0.1",
     port: int | None = None,
 ) -> tuple[str, str, uvicorn.Server, threading.Thread, str]:
+    record_startup("server setup begin")
     _ensure_stdio()
     sock, chosen_port = _bind_socket(host, port)
+    record_startup("loopback socket bound")
     token = secrets.token_urlsafe(24)
     asgi_app = create_app(session_token=token)
+    record_startup("application and profile initialized")
     saved_theme = asgi_app.state.db.get_settings().theme
     bg_color = THEME_BG_COLORS.get(saved_theme, "#323437")
 
@@ -129,22 +144,25 @@ def start_background_server(
     server = uvicorn.Server(config)
     server.install_signal_handlers = lambda: None
     thread = threading.Thread(
-        target=server.run,
-        kwargs={"sockets": [sock]},
+        target=_run_server,
+        args=(server, sock),
         daemon=True,
         name="engel-http-server",
     )
     thread.start()
+    record_startup("HTTP server thread started")
     url = f"http://{host}:{chosen_port}"
     if not _wait_for_server(url, token, thread):
         server.should_exit = True
         thread.join(timeout=2.0)
         raise RuntimeError(f"本地服务启动失败或超时：{url}")
+    record_startup("HTTP server ready")
     return url, token, server, thread, bg_color
 
 
 def run_desktop() -> None:
     _ensure_stdio()
+    record_startup("desktop entry")
     parser = argparse.ArgumentParser(description="Engel Desktop")
     parser.add_argument("--server-only", action="store_true", help="仅启动本地 HTTP 服务，不弹出桌面窗口")
     parser.add_argument("--port", type=int, default=None, help="指定本地端口（默认随机空闲端口）")
@@ -155,7 +173,9 @@ def run_desktop() -> None:
     if not args.server_only:
         mutex_handle = _acquire_single_instance_mutex()
         if mutex_handle == -1:
+            record_startup("duplicate launch ignored")
             return
+        record_startup("single-instance lock acquired")
 
     try:
         url, _token, server, thread, bg_color = start_background_server(port=args.port)
@@ -172,6 +192,7 @@ def run_desktop() -> None:
             return
 
         import webview
+        record_startup("pywebview imported")
 
         webview.settings['ALLOW_DOWNLOADS'] = True  # save local backups and exported books
         window = webview.create_window(
@@ -191,13 +212,15 @@ def run_desktop() -> None:
         try:
             webview.start(gui="edgechromium", debug=args.debug)
         finally:
+            record_startup("WebView2 main loop returned")
             server.should_exit = True
             thread.join(timeout=2.5)
-    except Exception:
+    except Exception as exc:
         ensure_runtime_dirs()
         tb = traceback.format_exc()
         log_file = USER_DATA_DIR / "startup_error.log"
         log_file.write_text(tb, encoding="utf-8")
+        record_startup("startup exception", type(exc).__name__)
         if not args.server_only:
             _show_windows_error(
                 "Engel 启动失败",

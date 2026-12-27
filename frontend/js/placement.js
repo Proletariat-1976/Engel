@@ -1,6 +1,7 @@
 import { api } from './api.js';
 import { sound } from './audio.js';
 import { esc } from './catalog.js';
+import { formHint } from './lexicon.js';
 import { answerReady, bindAnswerInput, inComposition } from './answer-input.js';
 
 const modes = {
@@ -222,7 +223,8 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
     const current = {run_id,question_id:item.id};
     const {total,html:sentence} = cloze(item);
     root.insertAdjacentHTML('beforeend',`<div class="book-note">${esc(item.level)}　·　${esc(languages[item.cue_lang] || item.cue_lang)}释义　·　${total} 空${total>1?'，每空一词 · 空格跳到下一空':''}</div>
-      <form id="placement-answer"><div class="cue-header cue-context"><div class="cue-meaning">${item.pos?`<span class="cue-pos">${esc(item.pos)}</span>`:''}${esc(item.gloss)}</div></div>
+      <form id="placement-answer"><div class="cue-header cue-context"><div class="cue-meaning">${item.pos?`<span class="cue-pos">${esc(item.pos)}</span>`:''}${esc(item.gloss)}</div>
+        ${formHint(item.tense_hint)}</div>
       <div class="cloze-sentence" lang="${esc(lang)}">${sentence}</div>
       ${feedback ? `<div class="placement-feedback" role="status"><strong>${esc(verdicts[feedback.verdict] || feedback.verdict)} · ${esc(feedback.score)} 分</strong>
         <div>目标答案　${esc(feedback.expected)}</div>

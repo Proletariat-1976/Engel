@@ -38,7 +38,7 @@ _GOV = {'helfen':'dat','unterstützen':'akk','antworten':'dat','folgen':'dat','d
 
 @lru_cache(maxsize=4096)
 def _lookup(lemma, gender=''):
-    for root in (paths.LEXICONS_DIR, paths.ASSETS_DIR/'build/output'):
+    for root in (paths.LEXICONS_DIR,):
         path = root/'de-replacements.db'
         if not path.is_file():
             continue
@@ -67,6 +67,11 @@ def morphology(headword, morph=None, pos=''):
     m = dict(morph or {})
     head = headword.partition('+')[0].strip()
     parts = head.split()
+    if parts[:1] == ['sich'] and m.get('infinitive'):
+        m['reflexive'] = True
+    if pos in ('adj','adjective','adv','adverb'):
+        m['modifier'] = head.lower()
+        m['attributive'] = pos in ('adj','adjective')
     if pos == 'determiner' and head.lower() in _PLURAL_QUANTIFIERS:
         m['plural_quantifier'] = head.lower()
     if len(parts)==2 and parts[0].lower() in ('der','das','die'):
@@ -239,18 +244,67 @@ def _quantifier_forms(m):
     return (head, head + 'n', head + 'r') if isinstance(head, str) and head in _PLURAL_QUANTIFIERS else ()
 
 
+def _modifiers(m):
+    base = m.get('modifier')
+    if not base:
+        return {}
+    fallback = {'oft': ('öfter','am häufigsten')}.get(base, ('',''))
+    stems = [base, m.get('comparative') or fallback[0], m.get('superlative') or fallback[1]]
+    forms = {}
+    for degree, stem in enumerate(stems):
+        if not stem:
+            continue
+        if m.get('attributive') and base != 'super':
+            if degree == 2:
+                stem = stem.removeprefix('am ').removesuffix('en')
+            for suffix in ('e','en','er','em','es'):
+                forms.setdefault(stem+suffix,(degree,suffix))
+            if degree == 2:
+                forms['am '+stem+'en'] = (degree,'am')
+        if degree != 2:
+            forms[stem] = (degree,'')
+        elif not m.get('attributive'):
+            stem = stem.removeprefix('am ')
+            forms[stem] = (degree,'')
+            forms['am '+stem] = (degree,'am')
+    return forms
+
+
+def _prep(m):
+    return next((w for w in _words(str(m.get('case_gov') or '')) if w in _PREPS), '')
+
+
+def _frame_parts(text, m):
+    words = _words(text)
+    prep = _prep(m)
+    if not prep or len(words) not in (2,3) or words[-1] != prep:
+        return None
+    return words[0], words[1:-1], prep
+
+
+def _is_frame(m):
+    return bool(m.get('infinitive') and _prep(m))
+
+
 def matches_surface(answer,m,ascii_ok):
     parts = answer.split()
     if not parts:
         return False
     if forms := _quantifier_forms(m):
         return answer.lower() in forms
+    if forms := _modifiers(m):
+        return any(match_german_token(answer,form,ascii_ok,False)[0] for form in forms)
     if m.get('gender'):
         if len(parts)>2 or (len(parts)==2 and not _det(parts[0])):
             return False
         return any(match_german_token(parts[-1],form,ascii_ok,False)[0] for form in noun_forms(m))
     forms = verb_forms(m)
     prefix = _prefix(m,forms)
+    if frame := _frame_parts(answer,m):
+        answer = frame[0]
+    elif len(parts) == 2 and parts[0] in {'habe','hast','hat','haben','habt','bin','bist','ist','sind','seid'}:
+        return any('pp' in tags and match_german_token(parts[1],form,ascii_ok,False)[0]
+                   for form,tags in forms.items())
     return any(match_german_token(answer,form,ascii_ok,False)[0] or
                (prefix and form.endswith(' '+prefix) and match_german_token(answer,form.split()[0],ascii_ok,False)[0])
                for form in forms)
@@ -260,6 +314,11 @@ def surfaces(sentence,target,tm,cm):
     parts = _words(target)
     if (source := _quantifier_forms(tm)) and (other := _quantifier_forms(cm)):
         return [other[source.index(target.lower())]] if target.lower() in source else []
+    if (source := _modifiers(tm)) and (other := _modifiers(cm)):
+        wanted = source.get(' '.join(_words(target)))
+        if wanted:
+            return [f for f,reading in other.items() if reading == wanted or
+                    cm.get('modifier') == 'super' and wanted[0] == 0 and reading == (0,'')]
     if cm.get('gender'):
         if not parts:
             return []
@@ -278,6 +337,14 @@ def surfaces(sentence,target,tm,cm):
     source,other = verb_forms(tm),verb_forms(cm)
     tp,cp = _prefix(tm,source),_prefix(cm,other)
     text = ' '.join(parts)
+    if sentence.count('___') in (2,3) and _is_frame(tm) and _is_frame(cm) and (frame := _frame_parts(text,tm)):
+        wanted = set(source.get(frame[0],()))
+        return [' '.join((f,*frame[1],_prep(cm))) for f,tags in other.items()
+                if ' ' not in f and (wanted - {'pp'}) & set(tags)]
+    if sentence.count('___') == 2 and len(parts) == 2 and 'pp' in source.get(parts[1],()):
+        aux = str(cm.get('perfekt_aux',''))
+        same_aux = aux == tm.get('perfekt_aux')
+        return [parts[0]+' '+f for f,tags in other.items() if same_aux and 'pp' in tags]
     if tp and _words(sentence.partition('___')[2])[-1:]==[tp]:
         text += ' '+tp
     before,_,after = sentence.partition('___')
@@ -412,12 +479,49 @@ def _verb_check(before,after,candidate,target,cm,tm,rules,ascii_ok,split_slot):
     return Derivation('valid_synonym','未发现德语局部形式冲突')
 
 
-def check_german_replacement(sentence,candidate,target,*,candidate_morph=None,target_morph=None,condition='',ascii_ok=False):
+def check_german_replacement(sentence,candidate,target,*,candidate_morph=None,target_morph=None,condition='',ascii_ok=False,
+                             answer_slots=None):
     cm, tm = candidate_morph or {}, target_morph or {}
     rules = rules_for(condition)
     before, marker, after = sentence.partition('___')
     if not marker or not candidate.strip():
         return Derivation('unknown','缺少题槽或候选词')
+    if bool(tm.get('reflexive')) != bool(cm.get('reflexive')) and tm.get('infinitive') and cm.get('infinitive'):
+        return Derivation('miss','替换会改变原题的反身结构')
+    target_slots = target.split(' ... ')
+    left = _words(before)
+    if left and left[-1] in {str(w).lower() for w in (rules.get('forbidden_left') or [])}:
+        return Derivation('miss','空前结构不满足子组共同条件')
+    if sentence.count('___') > 1 and _is_frame(tm) and (tf := _frame_parts(target,tm)):
+        cf = _frame_parts(candidate,cm)
+        if (not cf or len(cf[1]) != len(tf[1]) or cf[1] != tf[1] or
+                answer_slots is not None and list(map(_words,answer_slots)) != [[w] for w in (cf[0],*cf[1],cf[2])]):
+            return Derivation('miss','动词、反身代词或介词与原题空位不符')
+        pieces = sentence.split('___')
+        if (len(pieces) != len(target_slots)+1 or len(target_slots) != 2+len(tf[1]) or
+                not tm.get('infinitive') or not cm.get('infinitive') or
+                tm.get('separable') or cm.get('separable')):
+            return Derivation('unknown','未支持的分散配价框架')
+        if tf[1] and (not tm.get('reflexive') or tf[1][0] not in {'mich','dich','sich','uns','euch','mir','dir'}):
+            return Derivation('unknown','未识别三空配价框架的中间成分')
+        tcases, ccases = _cases(_government(tm,tf[0])), _cases(_government(cm,cf[0]))
+        # Only trust unambiguous case evidence; “den” also admits dative plural.
+        cases = _object_cases(_words(pieces[-1]))
+        if tcases and ccases and not tcases & ccases and (not cases & tcases or not cases & ccases):
+            return Derivation('miss','空外宾语不能同时满足两个配价框架')
+        after = ' '+cf[2]+' '+pieces[-1]
+        return _verb_check(before,after,cf[0],tf[0],cm,tm,rules,ascii_ok,False)
+    if sentence.count('___') == len(target_slots) == 2:
+        tf = verb_forms(tm)
+        if 'pp' in tf.get(target_slots[1].lower(), ()) and tm.get('perfekt_aux'):
+            given = (list(answer_slots) if answer_slots is not None else candidate.split())
+            if (len(given) != 2 or given[0].lower() != target_slots[0].lower() or
+                    cm.get('perfekt_aux') != tm.get('perfekt_aux')):
+                return Derivation('miss','完成时助动词与原题不符')
+            if not any('pp' in tags and match_german_token(given[1],form,ascii_ok,False)[0]
+                       for form,tags in verb_forms(cm).items()):
+                return Derivation('miss','完成时需要使用对应的过去分词')
+            return Derivation('valid_synonym','保留原题助动词与过去分词结构')
     if '___' in after:
         middle, _, after = after.partition('___')
         if '___' in after or (middle.strip() and cm.get('gender')):
@@ -425,10 +529,13 @@ def check_german_replacement(sentence,candidate,target,*,candidate_morph=None,ta
         if len(candidate.split())!=2:
             return Derivation('miss','双空题须同时填入两个成分')
         after = middle+' '+after
-    left = _words(before)
-    if left and left[-1] in {str(w).lower() for w in (rules.get('forbidden_left') or [])}:
-        return Derivation('miss','空前结构不满足子组共同条件')
     candidate, target = ' '.join(_words(candidate)), ' '.join(_words(target))
+    if (source := _modifiers(tm)) and (other := _modifiers(cm)):
+        wanted = source.get(target)
+        readings = {reading for form,reading in other.items() if match_german_token(candidate,form,ascii_ok,False)[0]}
+        if wanted and (wanted in readings or cm.get('modifier') == 'super' and wanted[0] == 0 and (0,'') in readings):
+            return Derivation('valid_synonym','修饰语保持原有比较级与词尾要求')
+        return Derivation('miss' if wanted else 'unknown','修饰语的级别或词尾与题面不符')
     if _quantifier_forms(tm) and _quantifier_forms(cm):
         expected = surfaces(sentence, target, tm, cm)
         if not expected:

@@ -302,6 +302,12 @@ class Training:
 
     @staticmethod
     def _save_receipt(conn, submission_id, card_id, fingerprint, result):
+        # Keep only the reading identity in user_data.db. Re-project editorial
+        # notes from the current profile when an already graded turn is retried.
+        if (info := result.get('reveal_info')) and 'root_data' in info:
+            info = info.copy()
+            info.pop('root_data')
+            result = {**result, 'reveal_info':info}
         conn.execute('INSERT INTO study_receipts VALUES(?,?,?,?)', (submission_id,card_id,fingerprint,encode(result)))
         # Older closed ids remain invalid forever; keep only recent response bodies.
         conn.execute('DELETE FROM study_receipts WHERE rowid <= (SELECT rowid FROM study_receipts ORDER BY rowid DESC LIMIT 1 OFFSET 256)')
@@ -321,7 +327,11 @@ class Training:
                 if receipt:
                     if receipt[0] != fingerprint:
                         raise ValueError('这次提交已处理，请重新进入训练')
-                    return json.loads(receipt[1])
+                    saved = json.loads(receipt[1])
+                    if (info := saved.get('reveal_info')) and info.get('sense_uid'):
+                        info['root_data'] = self.db.roots.for_entry(info['sense_uid'],saved['card_snapshot']['lang'],
+                                                                   info.get('usage_id',''))
+                    return saved
             turn = load_turn(conn,card_id,question_id)
             card = self.db.get_card(card_id)
             if not card:

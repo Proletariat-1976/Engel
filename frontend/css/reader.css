@@ -60,13 +60,18 @@ html:not([data-theme=paper]) {color-scheme:dark}
 .sample-sentence {border-color:var(--pine);background:color-mix(in srgb,var(--pine) 5%,transparent);padding:.65rem 1rem}
 .sample-sentence .l2-line {font-size:1.28rem}
 .cue-header {text-align:center;margin-top:clamp(1rem,7vh,6rem);text-wrap:balance}
-/* Without a sentence the definition is the question, not a supporting hint. */
-.cue-header :is(.cue-meaning,.gloss-l2) {font:clamp(1.4rem,2.1vw,1.85rem)/1.45 var(--book);color:var(--text)}
-.cue-context :is(.cue-meaning,.gloss-l2),.reveal-note .gloss-l2 {
-  font:1.3rem/1.5 var(--font-sans);color:var(--text);
+.cue-form {
+  align-self:center;max-width:100%;overflow-wrap:anywhere;
+  font:700 1.18rem/1.5 var(--font-sans);color:var(--main);
+  padding:.08em .55em;border-radius:.25em;background:color-mix(in srgb,var(--main) 8%,transparent);
 }
+/* Without a sentence the definition is the question, not a supporting hint. */
+.cue-header :is(.cue-meaning,.gloss-l2) {font:600 clamp(1.4rem,2.1vw,1.85rem)/1.45 var(--definition);color:var(--text)}
 .cue-context :is(.cue-meaning,.gloss-l2) {
-  max-width:56ch;margin-inline:auto;
+  font-size:1.3rem;line-height:1.5;max-width:56ch;margin-inline:auto;
+}
+.cue-context:has(:is(.cue-meaning,.gloss-l2))::after {
+  content:'';display:block;width:4rem;margin:.6rem auto .25rem;border-top:2px solid var(--pine);
 }
 .cue-pos {font:italic 1rem var(--font-serif);color:var(--pine);padding-right:.65rem;margin-right:.65rem;border-right:1px solid var(--rule-strong)}
 .cloze-sentence {text-align:center;line-height:1.85;letter-spacing:0;text-wrap:balance;margin:0 0 3vh}
@@ -169,6 +174,10 @@ html:not([data-theme=paper]) {color-scheme:dark}
 .practice-choices {grid-template-columns:2fr 1.3fr 1fr}
 .practice-choices label {display:grid;gap:.45rem;min-width:0}
 .practice-choices select,.practice-choices input {min-width:0;width:100%}
+.practice-choices [data-preview-first] {width:auto;accent-color:var(--pine)}
+.practice .practice-preview {width:100%;margin-block:0}
+.practice .practice-preview h2 {font-family:var(--word-face)}
+.practice-modes:has(label:nth-child(3):last-child) {grid-template-columns:repeat(auto-fit,minmax(min(13rem,100%),1fr))}
 .practice-char:empty {display:none}
 .practice-char,.practice-hint {text-align:center;color:var(--pine)}
 .practice-char button {padding:.3rem .75rem}

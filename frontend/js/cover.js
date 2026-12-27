@@ -84,7 +84,8 @@ export function coverMarkup(data, language, modes) {
     </section>
     <section class="leaf" id="epigraph-slot" aria-label="语录"></section>
   </div>
-  <footer class="cover-foot"><button class="text-btn" id="cover-profile" title="切换学习档案">${esc(data.profile.name)}</button><span>/　扉页</span></footer>`;
+  <footer class="cover-foot"><button class="text-btn" id="cover-profile" title="切换学习档案">${esc(data.profile.name)}</button><span>/　扉页</span>
+    <span class="app-version">Engel v${esc(data.version)}</span></footer>`;
 }
 
 function quotation(q) {

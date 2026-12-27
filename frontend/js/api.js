@@ -45,9 +45,15 @@ async function request(path, options = {}) {
 
 export const api = {
   audioGuide() { return request('/api/audio/guide'); },
+  getVersion() { return request('/api/health').then(info => info.version); },
+  lookup(params, signal) { return request(`/api/lookup?${new URLSearchParams(params)}`, {signal, cache:'no-store'}); },
   profiles() { return request('/api/profiles'); },
   createProfile(profile) { return request('/api/profiles',{method:'POST',body:JSON.stringify(profile)}); },
   switchProfile(id) { return request(`/api/profiles/${encodeURIComponent(id)}/activate`,{method:'POST'}); },
+  deleteProfile(id, name) {
+    return request(`/api/profiles/${encodeURIComponent(id)}`, {
+      method: 'DELETE', body: JSON.stringify({confirm_name: name})});
+  },
   profileBackup() { return request('/api/profiles/backup',{binary:true}); },
   restoreProfile(profile,file) {
     return request(`/api/profiles/restore?${new URLSearchParams(profile)}`,{
@@ -168,9 +174,10 @@ export const api = {
       method:'PUT', body:JSON.stringify({entry_source:entry.entry_source, entry_id:entry.id, include})
     });
   },
-  listEntries({ lang = "", q = "", includeSuspended = true, book = '', level = '', offset = 0, limit = 50, lemma = '', sense = '' } = {}) {
+  listEntries({ lang = "", q = "", includeSuspended = true, book = '', level = '', offset = 0, limit = 50, lemma = '', sense = '', installedOnly = false } = {}) {
     const params = new URLSearchParams();
     if (sense) params.set('sense_uid',sense);
+    if (installedOnly) params.set('installed_only','true');
     if (lemma) params.set('lemma_uid',lemma);
     params.set('book_id',book);
     params.set('level',level);
@@ -183,6 +190,12 @@ export const api = {
   },
   entryRelations(source,id,dictionary=false) {
     return request(`/api/entries/${encodeURIComponent(source)}/${encodeURIComponent(id)}/relations?${new URLSearchParams({dictionary})}`);
+  },
+  roots(params) {
+    return request(`/api/roots?${new URLSearchParams(params)}`);
+  },
+  rootFamily(rootId, lang='en') {
+    return request(`/api/roots/${encodeURIComponent(rootId)}?${new URLSearchParams({lang})}`);
   },
   createEntry(payload) {
     return request("/api/entries", {

@@ -138,10 +138,20 @@ def validate_network(data: dict[str, Any], *, partial=False) -> dict[str, Any]:
             if not isinstance(record,dict) or any(type(record.get(k,False)) is not bool
                                                    for k in ('context_required','allow_bare')):
                 raise ValueError('撤句限制必须使用布尔值')
+            rules = record.get('condition_rules', {})
+            if not isinstance(rules, dict) or any(
+                key in rules and (not isinstance(rules[key], list) or not all(isinstance(s, str) and s.strip() for s in rules[key]))
+                for key in ('only_sentences', 'bound_sentences', 'excluded_sentences')
+            ) or not set(rules.get('bound_sentences', ())) <= set(rules.get('only_sentences', ())):
+                raise ValueError('无效的题槽条件')
+        if 'explicit_only' in raw and (kind != 'Subgroup' or type(raw['explicit_only']) is not bool):
+            raise ValueError('explicit_only 必须是可替换子组的布尔值')
         for rel in rels:
             if not isinstance(rel, dict) or rel.get('type') not in ('equiv', 'near', 'narrower_of', 'confusable'):
                 raise ValueError('不支持的关系类型')
-            if rel.get('type') == 'narrower_of' or 'from' in rel or 'to' in rel:
+            if any(not isinstance(rel.get(k, ''), str) for k in ('profile_from', 'profile_to')):
+                raise ValueError('用法对辨析必须为文本')
+            if rel.get('type') == 'narrower_of' or {'from','to','profile_from','profile_to'} & rel.keys():
                 if any(not isinstance(rel.get(k),str) or not rel[k].strip() for k in ('from','to')):
                     raise ValueError('有向关系必须指定 from/to')
         if type(raw.get('version',1)) is not int or not 1 <= raw.get('version',1) < 2**63:
@@ -281,7 +291,7 @@ class RelationStore:
                 c.execute('BEGIN IMMEDIATE')
                 yield c
 
-    def _resolve(self, c, item, *, strict=False, cache=None):
+    def _resolve(self, c, item, *, strict=False, cache=None, package_uids=None, deferred=None):
         """Bare UIDs stay dormant. Complete lexical snapshots may grade, never become cards."""
         from app.core.catalog import _resolve_uid
         from app.core.importer import _normalized
@@ -315,7 +325,12 @@ class RelationStore:
                 continue
             if usage not in (usages or {'default'}):
                 if strict:
-                    raise ValueError(f'关系成员 usage_id 不存在：{uid}/{usage}')
+                    # A different edition of another book may lack this usage.
+                    # Keep the exact source reference for refresh, never substitute a sibling.
+                    if not package_uids or uid in package_uids or entry.sense_uid in package_uids:
+                        raise ValueError(f'关系成员 usage_id 不存在：{uid}/{usage}')
+                    deferred.add(entry.headword)
+                    result.append(m)
                 continue
             bound = dict(ref,sense_uid=entry.sense_uid)
             key = member_key(bound)
@@ -378,7 +393,7 @@ class RelationStore:
     def _projection_digest(c):
         # Reuse only a complete, unchanged projection, never a restored source-only
         # archive. Bump the salt when form projection or binding semantics change.
-        digest = hashlib.sha256(b'projection-2')
+        digest = hashlib.sha256(b'projection-3')
         for table in ('net_sources','net_edits','net_groups','net_checks','net_refs','sense_index',
                       'sense_aliases','lemmas','book_entries','book_contexts','context_meta',
                       'custom_entries','custom_contexts','lex.entries','lex.contexts'):
@@ -428,6 +443,8 @@ class RelationStore:
             changed = set()
             protected = 0
             cache = {}
+            package_uids = set(touched)
+            deferred = set()
             skipped = {g['cluster_id'] for g in valid if any(
                 m['member_ref'].get('sense_uid') in excluded for m in g['members'])}
             skipped.update(g['cluster_id'] for g in valid if g.get('family_id') in skipped)
@@ -436,7 +453,8 @@ class RelationStore:
                 if cid in skipped:
                     continue
                 old = previous.pop(cid,None)
-                resolved = self._resolve(c,dict(g,source_book_uid=book_uid),strict=True,cache=cache)
+                resolved = self._resolve(c,dict(g,source_book_uid=book_uid),strict=True,cache=cache,
+                                         package_uids=package_uids,deferred=deferred)
                 payload = _json(resolved)
                 if old == payload:
                     continue
@@ -458,8 +476,11 @@ class RelationStore:
                     changed.add(cid)
             c.execute('UPDATE net_sources SET book_version=? WHERE local_id=? AND source_uid=?',
                       (version,local_id,book_uid))
-            self.refresh(c,touched,changed,cache=cache)
-            return dict(imported=len(valid)-len(skipped), changed=len(changed), protected=protected)
+            self.refresh(c,package_uids,changed,cache=cache)
+            result = dict(imported=len(valid)-len(skipped), changed=len(changed), protected=protected)
+            if deferred:
+                result['deferred_headwords'] = sorted(deferred)
+            return result
 
     def _remove(self,c,column,value):
         rows = list(c.execute(f'SELECT cluster_id,source_uid FROM net_sources WHERE {column}=?',(value,)))

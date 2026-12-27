@@ -72,6 +72,21 @@ dialog.biography::backdrop { background:rgba(15,26,22,.61); backdrop-filter:blur
 .biography article h2 { font-size:1.2em; line-height:1.55; margin:1.9em 0 .7em; color:var(--pine); text-wrap:balance }
 .biography .bio-mask { word-break:break-all; font-family:monospace; letter-spacing:-.03em; color:var(--text) }
 .biography .bio-end { color:var(--main); text-align:center; font:22px Georgia,serif; margin:2em auto 1em }
+/* A single-line dedication replaces the long-form reading layout. */
+.biography .bio-scroll:has(.bio-prose > p:only-child) { display:flex; flex-direction:column }
+.biography .bio-scroll:has(.bio-prose > p:only-child) figure { flex:none }
+.biography article:has(.bio-prose > p:only-child) {
+  flex:none; width:100%; text-align:center; padding-block:clamp(22px,4vh,48px);
+}
+.biography article:has(.bio-prose > p:only-child) .bio-dates { justify-content:center }
+.biography article:has(.bio-prose > p:only-child) .bio-dates::after {
+  content:''; height:1px; width:2.6em; background:currentColor;
+}
+.biography article .bio-prose > p:only-child {
+  margin:0 auto; text-align:center; text-wrap:balance; hyphens:none;
+  font-size:1.45em; font-weight:700; line-height:1.65;
+}
+.biography article:has(.bio-prose > p:only-child) .bio-end { margin:1.5em auto 0 }
 .biography .bio-foot { position:relative; border-top:1px solid var(--rule); min-height:clamp(54px,8vh,76px) }
 .biography .bio-progress { position:absolute; top:-1px; left:0; height:2px; background:var(--main) }
 .biography .bio-switch { justify-content:space-between; flex:1; gap:.5em }
