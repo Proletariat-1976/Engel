@@ -34,10 +34,94 @@ def add(db, word, minutes=None, lang='en', book=None):
     return card.card_id
 
 
-def submit(sm, word, **kwargs):
-    cue = sm.next_item(lang='en')['cue']
+def submit(sm, word, lang='en', **kwargs):
+    cue = sm.next_item(lang=lang)['cue']
     return sm.submit_answer(**{k: cue[k] for k in ('card_id', 'context_id', 'mode', 'question_id', 'submission_id')},
-                            user_answers=[word], **kwargs)
+                            user_answers=[word] if isinstance(word, str) else word, **kwargs)
+
+
+def add_form(db, minutes=-60, lang='de'):
+    if lang == 'de':
+        word = 'finden'
+        morph = dict(verb_class='strong', infinitive=word, pres_3sg='findet', praeteritum='fand',
+                     perfekt_aux='hat', partizip_ii='gefunden')
+    else:
+        word = 'find'
+        morph = dict(verb_class='irregular', past='found', past_participle='found')
+    entry, _ = db.create_custom_entry(dict(lang=lang, headword=word, gloss_zh='找到', pos='verb', morphology=morph))
+    due = (datetime.now(timezone.utc) + timedelta(minutes=minutes)).isoformat()
+    return db.ensure_card(entry.entry_source, entry.id, lang, 'form_drill', due_at=due)
+
+
+def test_form_and_concept_share_slots_in_due_order(study):
+    db, sm = study
+    form = add_form(db)
+    first = add(db, 'heute', -90, 'de')
+    last = add(db, 'gut', -30, 'de')
+    assert sm.next_item(lang='de')['cue']['card_id'] == first
+    submit(sm, 'heute', 'de')
+    done = sm.next_item(lang='de')
+    s = done['queue_summary']
+    assert done['status'] == 'done' and db.get_card(form.card_id) == form
+    assert (s['due_words'], s['due_forms'], s['deferred_reviews'], s['actionable_now']) == (1, 1, 2, 0)
+    plan(db, limit=2)
+    item = sm.next_item(lang='de')
+    assert item['cue']['card_id'] == form.card_id
+    assert [text for _, text, kind in sm.audio_lookahead(item, db.get_settings()) if kind == 'word'] == ['finden']
+    assert submit(sm, ['findet', 'fand', 'hat gefunden'], 'de')['rating'] == 3
+    done = SessionManager(db).next_item(lang='de')
+    assert done['status'] == 'done' and done['queue_summary']['reviewed_today'] == 2
+    assert sm.get_queue_summary(lang='en')['review_remaining'] == 2
+    plan(db, 'due', 0)
+    assert sm.next_item(lang='de')['cue']['card_id'] == last
+
+
+def test_form_pauses_at_zero_and_correction_uses_no_extra_slot(study):
+    db, sm = study
+    form = add_form(db, lang='en')
+    add(db, 'garden', -10)
+    turn = sm.next_item(lang='en')['cue']
+    plan(db, limit=0)
+    assert SessionManager(db).next_item(lang='en')['status'] == 'done'
+    plan(db)
+    assert sm.next_item(lang='en')['cue']['question_id'] == turn['question_id']
+    submit(sm, ['', ''], reveal=True)
+    retry = sm.next_item(lang='en')
+    assert retry['cue']['card_id'] == form.card_id and retry['queue_summary']['review_remaining'] == 0
+    assert retry['queue_summary']['pending_corrections'] == retry['queue_summary']['actionable_now'] == 1
+    submit(sm, ['found', 'found'])
+    done = sm.next_item(lang='en')
+    assert done['status'] == 'done'
+    s = done['queue_summary']
+    assert (s['reviewed_today'], s['reviews_today'], s['deferred_reviews']) == (1, 2, 1)
+
+
+def test_form_retest_reserves_target_slot_before_commit(study):
+    db, sm = study
+    plan(db, 'target', 1)
+    form = add_form(db)
+    add(db, 'gut', 300, 'de')
+    assert sm.get_queue_summary(lang='de')['early_reviews'] == 0
+    answers = ['findet', 'fand', 'hat gefunden']
+    assert submit(sm, answers, 'de', hint_level=2)['queued_retest']
+    sm = SessionManager(db)
+    item = sm.next_item(lang='de')
+    assert item['cue']['is_retest'] and item['cue']['card_id'] == form.card_id
+    s = item['queue_summary']
+    assert (s['reserved_reviews'], s['review_remaining'], s['early_reviews']) == (1, 0, 0)
+    assert (s['pending_corrections'], s['in_session_retests'], s['actionable_now']) == (0, 1, 1)
+    submit(sm, answers, 'de')
+    assert sm.get_queue_summary(lang='de')['reviewed_today'] == 1
+
+
+def test_target_does_not_pull_forward_future_forms(study):
+    db, sm = study
+    plan(db, 'target', 2)
+    form = add_form(db, minutes=3)
+    form.reps = 1
+    db.update_card(form)
+    assert sm.next_item(lang='de')['status'] == 'done'
+    assert sm.get_queue_summary(lang='de')['early_reviews'] == 0
 
 
 def test_cap_preserves_due_dates_and_allows_new_words(study):
@@ -117,11 +201,61 @@ def test_lapse_not_counted_twice_and_no_learn_ahead_bypass(study):
     cid = add(db, 'apple', -60)
     add(db, 'garden', 3)
     submit(sm, '', reveal=True)
+    summary = sm.get_queue_summary(lang='en')
+    assert summary['pending_corrections'] == summary['actionable_now'] == 1
     assert sm.next_item(lang='en')['cue']['card_id'] == cid
     submit(sm, 'apple')
     done = sm.next_item(lang='en')
     assert done['status'] == 'done' and done['queue_summary']['reviewed_today'] == 1
     assert done['queue_summary']['reviews_today'] == 2
+
+
+def test_missed_new_words_count_until_corrected_even_when_quotas_are_full(study):
+    db, sm = study
+    plan(db, new=5)
+    add(db, 'road', -60)
+    submit(sm, 'road')
+    words = {add(db, word): word for word in ('lake', 'tree', 'pond', 'sky', 'cloud')}
+    for cid in words:
+        sm.complete_stage0(cid)
+    for i in range(5):
+        submit(sm, '', reveal=True)
+        s = sm.get_queue_summary(lang='en')
+        assert (s['ready_stage0'], s['pending_corrections'], s['actionable_now']) == (4-i, i+1, 5)
+        assert (s['introduced_today'], s['reviewed_today'], s['review_remaining']) == (5, 1, 0)
+        assert s['due_reviews'] == 0  # None of the five-minute steps has elapsed.
+    assert sm.get_queue_summary(lang='de')['pending_corrections'] == 0
+
+    # A step crossing its due time must move neither the total nor the quota.
+    card = db.get_card(next(iter(words)))
+    card.due_at = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    db.update_card(card)
+    sm = SessionManager(db)
+    s = sm.get_queue_summary(lang='en')
+    assert (s['due_reviews'], s['pending_corrections'], s['actionable_now']) == (1, 5, 5)
+    submit(sm, '', reveal=True)  # Another lapse on the same card still counts once.
+    for remaining in range(5, 0, -1):
+        item = sm.next_item(lang='en')
+        s = item['queue_summary']
+        assert s['actionable_now'] == s['pending_corrections'] == remaining
+        submit(sm, words[item['cue']['card_id']])
+    done = sm.next_item(lang='en')
+    assert done['status'] == 'done'
+    s = done['queue_summary']
+    assert (s['pending_corrections'], s['actionable_now'], s['reviewed_today']) == (0, 0, 1)
+
+
+def test_correction_count_follows_rating_override_and_suspension(study):
+    db, sm = study
+    plan(db, 'due')
+    cid = add(db, 'garden', -60)
+    result = submit(sm, 'garden')
+    for rating, expected in [(1, 1), (3, 0), (1, 1)]:
+        sm.override_review_rating(result['log_id'], rating)
+        s = sm.get_queue_summary(lang='en')
+        assert s['pending_corrections'] == s['actionable_now'] == expected
+    sm.set_card_suspended(cid, True)
+    assert sm.get_queue_summary(lang='en')['pending_corrections'] == 0
 
 
 @pytest.mark.parametrize('needs_correction', [False, True])

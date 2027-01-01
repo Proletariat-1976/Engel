@@ -52,7 +52,7 @@ export function bindBatch({ lang, showToast, study, browse, renderNotes }) {
     if (vbook && !sourceOption) {
       ordinaryTarget = book.value;
       const label = book.selectedOptions[0]?.text || '个人词本';
-      sourceOption = new Option(`按包来源处理（认读自动选册；默写到 ${label}）`, '', false, true);
+      sourceOption = new Option(`按包来源处理（认读及已安装官方册自动匹配；其他默写到 ${label}）`, '', false, true);
       book.prepend(sourceOption);
       sourceOption.selected = true;
     } else if (!vbook && sourceOption) {
@@ -216,6 +216,7 @@ function renderPreview(slot, res, title, renderNotes, commit) {
     metadata?.level, metadata?.source, metadata?.license_text].filter(Boolean).map(esc).join(' · ');
   slot.innerHTML = `<section class="step-card" style="overflow-wrap:anywhere">
     <div class="step-title"><span class="step-num">02</span>预览 ${esc(FORMAT_LABELS[format_detected] || format_detected)} → ${roots?.only ? '当前档案的词根索引' : esc(title)}</div>
+    ${res.installed_version ? `<p class="book-note">已匹配原册「${esc(title)}」：${esc(res.installed_version)} → ${esc(metadata.version || '未标版本')}。沿用原卡和学习进度。${res.blocked_count ? `存在 ${res.blocked_count} 项冲突，请先交卷或处理冲突，再重新预览。` : '更新前请先备份当前档案。'}</p>` : ''}
     ${meta ? `<div class="book-note">原词书：${meta}</div>` : ''}
     ${roots ? `<div class="book-note">词根包：${roots.nodes} 个词根 · ${roots.edges} 条义项关系 · ${roots.cognates} 对同源词</div>` : ''}
     ${importIssues(res.errors, '无法导入', 'err')}${importIssues(res.warnings, '提醒', 'warn')}
@@ -246,7 +247,8 @@ function renderPreview(slot, res, title, renderNotes, commit) {
     const blocked = res.blocked_count || 0;
     slot.querySelector('#imp-totals').textContent = `解析 ${entries.length} 条 · 重复 ${res.duplicates.length} · 阻止导入 ${blocked} · 改选 ${edits.length - skipped} · 手动跳过 ${skipped}`;
     button.textContent = blocked ? `仅导入可用项（${entries.length - skipped - blocked}）` : edits.length ? '确认按选择导入' : '一键确认全部推荐';
-    button.disabled = skipped + blocked === entries.length;
+    if (res.installed_version && blocked) button.textContent = '请先处理冲突';
+    button.disabled = skipped + blocked === entries.length || Boolean(res.installed_version && res.blocked_count);
   }
   function renderPage() {
     rows.innerHTML = entries.slice(offset, offset + pageSize).map((entry, idx) =>

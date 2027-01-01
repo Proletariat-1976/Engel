@@ -135,7 +135,7 @@ class BookStore:
             (book_id, source, source, entry_id))
 
     def set_membership(self, book_id, source, entry_id, include):
-        with self.study_transaction() as conn:
+        with self.study_transaction() as conn, self.relations.preserving_clean(conn):
             entry = self.get_entry(source, entry_id)
             if not entry:
                 raise ValueError('词条不存在')
@@ -195,8 +195,7 @@ class BookStore:
         ids = list(dict.fromkeys(book_ids))
         if not ids:
             raise ValueError('请先选择词书')
-        with self.study_transaction() as conn:
-            self.relations.attach(conn)
+        with self.study_transaction() as conn, self.relations.preserving_clean(conn):
             rows = conn.execute("SELECT id,kind,lang,study_mode,uninstalled FROM books "
                                 "WHERE id IN (SELECT value FROM json_each(?))", (json.dumps(ids),)).fetchall()
             if len(rows) != len(ids) or any(
@@ -267,19 +266,21 @@ class BookStore:
         lang = payload['lang']
         with self._connect_user(write=True) as conn:
             catalog._attach(self, conn)
+            self.relations.attach(conn)
             conn.execute('BEGIN IMMEDIATE')
-            target = self.target_book(conn,lang,book_id)
-            mode = self.book_mode(conn, target)
-            key = _normalized(payload['headword'])
-            matches = catalog._local(self, conn, lang, [key])[key]
-            match = catalog._match(conn, payload, matches)
-            if not match:
-                entry,card = self.create_custom_entry(payload,skip_stage0,book_id=target,connection=conn)
-                self.relations.refresh(conn,[entry.sense_uid])
-                return entry,card,False
-            source,eid = match['entry_source'],match['id']
-            catalog._merge(self, conn, target, match, payload, skip_stage0)
-            self.relations.refresh(conn,[match['sense_uid']])
+            with self.relations.preserving_clean(conn):
+                target = self.target_book(conn,lang,book_id)
+                mode = self.book_mode(conn, target)
+                key = _normalized(payload['headword'])
+                matches = catalog._local(self, conn, lang, [key])[key]
+                match = catalog._match(conn, payload, matches)
+                if not match:
+                    entry,card = self.create_custom_entry(payload,skip_stage0,book_id=target,connection=conn)
+                    self.relations.refresh(conn,[entry.sense_uid])
+                    return entry,card,False
+                source,eid = match['entry_source'],match['id']
+                catalog._merge(self, conn, target, match, payload, skip_stage0)
+                self.relations.refresh(conn,[match['sense_uid']])
         return self.get_entry(source,eid),self.get_card_by_entry(source,eid,'recognition' if mode=='recognition' else 'concept_recall'),True
 
     def import_batch(self, raw_text, lang, book_id=None, skip_duplicates=True, skip_stage0=False):
@@ -501,8 +502,8 @@ class BookStore:
     def daily_answers(self, lang, start):
         """First committed answer establishes today's category, even after a lapse.
 
-        Cards imported straight into the active queue have no preview. A normal
-        preview's first test (even after midnight) stays separate from reviews.
+        Form drills and direct imports cost one slot even on their first answer.
+        A preview's first test (even after midnight) stays separate from reviews.
         """
         with self._connect_user() as conn:
             rows = conn.execute('''SELECT r.card_id, r.card_type, c.encoded_at,
@@ -513,19 +514,19 @@ class BookStore:
             reviews = total = 0
             for row in rows:
                 total += 1
-                if row['card_type'] != 'concept_recall' or row['card_id'] in answered:
+                if row['card_id'] in answered:
                     continue
                 answered.add(row['card_id'])
-                if row['previous'] or not row['encoded_at']:
+                if row['card_type'] == 'form_drill' or row['previous'] or not row['encoded_at']:
                     reviews += 1
             return total, reviews, answered
 
-    def queue_counts(self, lang, today, now, excluded, answered):
+    def queue_counts(self, lang, today, now, excluded, answered, *, learn_ahead_cutoff):
         with self._connect_user() as conn:
             return dict(conn.execute(f'''WITH scoped AS (
                 SELECT *, lifecycle_state='active' AND buried_until IS NOT :today
                     AND card_id NOT IN (SELECT value FROM json_each(:excluded)) AS available,
-                    card_type='concept_recall' AND card_id NOT IN (SELECT value FROM json_each(:answered)) AS fresh_slot,
+                    card_id NOT IN (SELECT value FROM json_each(:answered)) AS fresh_slot,
                     (due_at IS NULL OR due_at<=:now) AS due
                 FROM cards c WHERE lang=:lang AND c.card_type!='recognition' AND {IN_SCOPE}
                     AND NOT EXISTS (SELECT 1 FROM placement_pending p WHERE p.card_id=c.card_id))
@@ -538,13 +539,17 @@ class BookStore:
                 count(*) FILTER (WHERE lifecycle_state='encoded_pending_first_test' AND buried_until IS NOT :today
                     AND card_id NOT IN (SELECT value FROM json_each(:excluded))) AS ready_stage0,
                 count(*) FILTER (WHERE available AND due) AS due_reviews,
-                count(*) FILTER (WHERE available AND due AND fresh_slot) AS due_words,
-                count(*) FILTER (WHERE available AND NOT due AND fresh_slot AND reps>0) AS future_words
+                count(*) FILTER (WHERE available AND NOT fresh_slot
+                    AND (due_at IS NULL OR due_at<=:learn_ahead)) AS pending_corrections,
+                count(*) FILTER (WHERE available AND due AND fresh_slot AND card_type='concept_recall') AS due_words,
+                count(*) FILTER (WHERE available AND due AND fresh_slot AND card_type='form_drill') AS due_forms,
+                count(*) FILTER (WHERE available AND NOT due AND fresh_slot AND card_type='concept_recall' AND reps>0) AS future_words
                 FROM scoped''', dict(lang=lang, today=today, now=now.isoformat(),
+                    learn_ahead=learn_ahead_cutoff.isoformat(),
                     answered=json.dumps(list(answered)), excluded=json.dumps(list(excluded)))).fetchone())
 
     def candidates(self, lang, state, today, excluded, *, cutoff=None, limit=None,
-                   followups_only=None, early_after=None, card_ids=None, scheduled_only=False):
+                   early_after=None, card_ids=None, scheduled_only=False):
         where = ['c.lang=?','c.lifecycle_state=?','c.buried_until IS NOT ?',"c.card_type!='recognition'",IN_SCOPE,
                  'NOT EXISTS (SELECT 1 FROM placement_pending p WHERE p.card_id=c.card_id)']
         params = [lang,state,today]
@@ -555,9 +560,6 @@ class BookStore:
         if cutoff:
             where.append('(c.due_at IS NULL OR c.due_at<=?)')
             params.append(cutoff.isoformat())
-        if followups_only is not None:
-            where.append("(c.card_type='form_drill' OR c.card_id IN (SELECT value FROM json_each(?)))")
-            params.append(json.dumps(list(followups_only)))
         if early_after is not None:
             where.append("c.card_type='concept_recall' AND c.reps>0 AND c.due_at>?")
             params.append(early_after.isoformat())
@@ -566,7 +568,7 @@ class BookStore:
             params.append(json.dumps(list(excluded)))
         if card_ids is not None:
             where.append('c.card_id IN (SELECT value FROM json_each(?))')
-            params.append(json.dumps(card_ids))
+            params.append(json.dumps(list(card_ids)))
         order = 'encoded_at' if state == 'encoded_pending_first_test' else 'due_at'
         sql = f"SELECT c.* FROM cards c WHERE {' AND '.join(where)} ORDER BY {order},created_at,c.rowid LIMIT ?"
         with self._connect_user() as conn:

@@ -24,22 +24,25 @@ function bookTitles(books) {
 
 // These are remaining slots, not the configured targets or all due cards.
 export function planBreakdown(s) {
-  const pending = s.due_words - s.deferred_reviews;
+  const due = s.due_words + s.due_forms;
+  const pending = due - s.deferred_reviews;
+  const followups = s.pending_corrections || 0;
   const available = pending + s.early_reviews;
   const short = s.daily_review_mode === 'target' ? s.review_remaining - available : 0;
   const notes = [s.ready_stage0 && `待首测 ${s.ready_stage0}`,
     pending && `到期可练 ${pending}`, s.early_reviews && `提前补足 ${s.early_reviews}`,
     s.deferred_reviews && `限额外到期 ${s.deferred_reviews}`, s.in_session_retests && `待复测 ${s.in_session_retests}`,
-    s.due_reviews > s.due_words && `纠错或形态 ${s.due_reviews - s.due_words}`,
-    short > 0 && `可用旧词不足，还差 ${short} 个`,
+    s.due_forms && `到期共 ${due} 张，含形态 ${s.due_forms} 张`,
+    followups && `待纠错 ${followups}`,
+    short > 0 && `可复习的卡片不足，还差 ${short} 张`,
     s.new_available + s.introduced_today < s.daily_new_limit && '当前范围新词不足'];
   const r = s.recognition;
   const recognition = r?.enabled ? `认读 · 待学 ${r.new_available} · 到期 ${r.due_reviews} · 短步长 ${r.short_steps}` : '';
-  return {available, notes: notes.filter(Boolean), recognition};
+  return {available, followups, notes: notes.filter(Boolean), recognition};
 }
 
 function plan(s, mode) {
-  const {available, notes, recognition} = planBreakdown(s);
+  const {available, followups, notes, recognition} = planBreakdown(s);
   const limit = s.daily_review_mode === 'due' ? '' : `<i>/</i>${s.daily_review_limit}`;
   return `<section class="daily">
     <div class="cover-row"><h2>今日计划</h2><button id="btn-daily-plan" class="text-btn" aria-haspopup="dialog">调整计划</button></div>
@@ -48,7 +51,7 @@ function plan(s, mode) {
       <div>复习 <span><b>${s.reviewed_today}</b>${limit}</span><small>${mode}</small></div>
     </div>
     <details>
-      <summary>今日可学新词 ${s.new_available} 个，可复习旧词 ${available} 个</summary>
+      <summary>今日可学新词 ${s.new_available} 个，可复习 ${available} 张卡${followups ? `，待纠错 ${followups} 张` : ''}</summary>
       <div class="plan-detail">${[mode, ...notes].join(' · ')}</div>
     </details>
     ${recognition ? `<div class="plan-note">${recognition}</div>` : ''}
@@ -75,6 +78,7 @@ export function coverMarkup(data, language, modes) {
         <button id="cover-books" class="text-btn">管理词书</button>
         <button id="btn-go-capture" class="text-btn">录入新词</button>
         <button id="btn-placement" class="text-btn">水平测试与过筛</button>
+        ${data.total_entries === 0 ? '<button id="cover-restore" class="text-btn">从旧版恢复进度</button>' : ''}
       </div>
       <div class="reading-progress">
         <div class="cover-row">已练义项 · 当前范围<span><b>${number(studied)}</b> / ${number(data.scope_count)}</span></div>

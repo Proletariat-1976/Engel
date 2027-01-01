@@ -115,6 +115,12 @@ export const api = {
   recordAid({card_id,question_id},aid) {
     return request('/api/session/aid',{method:'POST',keepalive:true,body:JSON.stringify({card_id,question_id,aid})});
   },
+  getQueueSummary(lang, studyFilter = 'all') {
+    const params = new URLSearchParams();
+    if (lang) params.set("lang", lang);
+    params.set('study_filter', studyFilter);
+    return request(`/api/session/queue?${params.toString()}`);
+  },
   submitAnswer(payload) {
     return request("/api/session/submit", {
       method: "POST",
@@ -143,6 +149,9 @@ export const api = {
   books(lang) { return request(`/api/books?${new URLSearchParams({lang})}`); },
   updateBookScope(lang, changes) {
     return request('/api/books/scope', {method:'PATCH', body:JSON.stringify({lang, changes})});
+  },
+  practiceFilters(lang) {
+    return request(`/api/practice/filters?${new URLSearchParams({ lang })}`);
   },
   startPractice(data) { return request('/api/practice/start', {method:'POST', body:JSON.stringify(data)}); },
   practiceAction(data) { return request('/api/practice/action', {method:'POST', body:JSON.stringify(data)}); },
@@ -229,6 +238,24 @@ export const api = {
   },
   exportBackup() {
     return request("/api/backup/export");
+  },
+  getLearningAudit(lang = "all", days = 30) {
+    const params = new URLSearchParams({ lang: lang || "all", days: String(days) });
+    return request(`/api/stats/audit?${params.toString()}`);
+  },
+  getStorageStatus() {
+    return request("/api/maintenance/storage");
+  },
+  pruneBackups(scope = "profile", keep_latest = 2) {
+    return request("/api/maintenance/backups/prune", {
+      method: "POST",
+      body: JSON.stringify({ scope, keep_latest }),
+    });
+  },
+  vacuumDatabases() {
+    return request("/api/maintenance/vacuum", {
+      method: "POST",
+    });
   },
   getImportPrompt(lang, wordsText = "") {
     return request("/api/import/prompt", {

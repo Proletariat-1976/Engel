@@ -19,7 +19,7 @@ from app.plugins.registry import registry
 
 class PlacementRequest(BaseModel):
     lang: str
-    action: Literal['start', 'resume', 'answer', 'listened', 'confirm', 'dispute', 'pause', 'finish', 'apply', 'collect', 'undo']
+    action: Literal['start', 'resume', 'answer', 'listened', 'confirm', 'dispute', 'pause', 'finish', 'apply', 'collect', 'undo', 'delete']
     run_id: str = ''
     question_id: str = ''
     mode: Literal['placement', 'screening', 'verify', 'recheck'] = 'placement'
@@ -44,7 +44,16 @@ def _start(db, req):
     limit = req.limit or (36 if req.mode == 'placement' else 30)
     if req.mode == 'placement' and limit < 30:
         raise ValueError('定级预算至少 30 题，可随时提前结束')
-    rows = pool.pool(db, req.lang, req.mode, req.level, req.book_id)
+    selected_books = list(dict.fromkeys(b.strip() for b in req.book_ids if b and b.strip()))
+    if selected_books:
+        if req.mode != 'placement':
+            raise ValueError('仅水平测试支持多选词书范围')
+        valid_ids = {b['id'] for b in pool.inventory(db, req.lang)['books']}
+        if not set(selected_books) <= valid_ids:
+            raise ValueError('所选词书不可用或已卸载，请重新选择')
+        rows = pool.pool(db, req.lang, req.mode, req.level, req.book_id, book_ids=selected_books)
+    else:
+        rows = pool.pool(db, req.lang, req.mode, req.level, req.book_id)
     if not rows:
         raise ValueError('所选范围暂无符合条件的普通训练题，请检查范围或到期时间')
     present = {r['level'] for r in rows}
@@ -59,7 +68,8 @@ def _start(db, req):
     stats = {v: dict(n=0, points=0, forms=0, independent=0, exact=0, assisted=0, form_slip=0,
                      synonym=0, typo=0, miss=0, give_up=0) for v in levels}
     return dict(id=uuid.uuid4().hex, mode=req.mode, lang=req.lang, created_at=utc_now_iso(), algorithm=1,
-                level=req.level, book_id=req.book_id, cue=req.cue, levels=levels, stats=stats,
+                level=req.level, book_id=req.book_id, book_ids=selected_books if req.mode == 'placement' else [],
+                cue=req.cue, levels=levels, stats=stats,
                 current=current, origin=current, direction=0, group=[], confirming=False,
                 queue=dict(groups), status='active', count=0, limit=limit, question=None, skipped=0,
                 disputed=0, weak=[], applied=False, collected=False, changes=0)
@@ -155,7 +165,7 @@ def _view(db, run):
     if run['mode'] == 'placement' and run['status'] == 'done' and not run['applied']:
         levels = [r['level'] for r in rows if r['band'] == '高熟练级']
         if levels:
-            options = pool.disable_options(db, run['lang'], levels)
+            options = pool.disable_options(db, run['lang'], levels, book_ids=run.get('book_ids') or None)
     q = run['question']
     question = {k:q[k] for k in ('id','sentence','gloss','cue','cue_lang','pos','lang','level',
                                   'blanks','feedback','message')} if q else None
@@ -169,6 +179,7 @@ def _view(db, run):
             counts = compute_blank_word_counts(ctx.blank_answers or [ctx.target_form])
         question.update(counts=counts or [1]*q['blanks'], used_audio=q.get('used_audio', False))
     return dict(result, report=rows, weak_count=len(run['weak']), disable_books=options, question=question,
+                book_ids=run.get('book_ids') or [],
                 can_undo=bool(run['changes'] and not run.get('undone')))
 
 
@@ -199,7 +210,10 @@ class Placement:
                 return dict(verify_count=len(pool.pool(self.db, lang, 'verify')) if count else 0)
             data = pool.inventory(self.db, lang)
             data['history'] = [dict(r) for r in conn.execute('''SELECT id,mode,created_at,status,
-                json_extract(payload,'$.count') AS count FROM placement_runs WHERE lang=?
+                json_extract(payload,'$.count') AS count,
+                coalesce(json_extract(payload,'$.changes'),0) AS changes,
+                coalesce(json_extract(payload,'$.undone'),0) AS undone
+                FROM placement_runs WHERE lang=?
                 ORDER BY status='done',created_at DESC LIMIT 100''', (lang,))]
             active = next((r for r in data['history'] if r['status'] == 'active'), None)
             data['active'] = _view(self.db, _load(conn, lang, active['id'])) if active else None
@@ -210,6 +224,11 @@ class Placement:
             raise ValueError('未安装该语种')
         with self.session._command() as conn:
             run = _start(self.db, req) if req.action == 'start' else _load(conn, req.lang, req.run_id)
+            if req.action == 'delete':
+                conn.execute('DELETE FROM placement_items WHERE run_id=?', (run['id'],))
+                conn.execute('DELETE FROM placement_changes WHERE run_id=?', (run['id'],))
+                conn.execute('DELETE FROM placement_runs WHERE id=? AND lang=?', (run['id'], req.lang))
+                return dict(deleted=True, id=run['id'])
             if req.action in ('start','resume') and run['status'] != 'done':
                 conn.execute('''UPDATE placement_runs SET status='paused',payload=json_set(payload,'$.status','paused')
                     WHERE lang=? AND status='active' AND id!=?''', (req.lang,run['id']))

@@ -476,6 +476,10 @@ class LanguagePlugin(ABC):
         """Whether this entry warrants an independent form_drill card."""
 
     @abstractmethod
+    def form_drill_speech(self, entry: EntryItem) -> str:
+        """Local TTS prompt for the full paradigm. Only expose after reveal."""
+
+    @abstractmethod
     def build_stage0_preview(
         self, entry: EntryItem, root_entry: EntryItem | None = None
     ) -> dict[str, Any]:

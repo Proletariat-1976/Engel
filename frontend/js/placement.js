@@ -107,14 +107,25 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
     }
   }
 
+  function confirmDelete(row) {
+    if (row.changes && !row.undone && row.can_undo !== false) {
+      return confirm('删除这条测试记录？已调整的学习进度会保留，但删除后将无法再撤销该场排期。');
+    }
+    if (row.status !== 'done') {
+      return confirm('删除这条未完成的测试记录？已确认的过筛排期不受影响。');
+    }
+    return confirm('删除这条历史测试记录？不会影响学习进度。');
+  }
+
   function action(name, options = {}) {
     if (!busy && isCurrent()) stopAudio();
     return request(async () => {
       const result = await api.placementAction({lang, action:name, ...options});
-      if (name === 'pause' && isCurrent()) return api.placementOverview(lang);
+      if ((name === 'pause' || name === 'delete') && isCurrent()) return api.placementOverview(lang);
       return result;
     }, data => {
       if (name === 'pause') { setup(data); showToast('已暂停，可从历史记录续测'); return; }
+      if (name === 'delete') { setup(data); showToast('已删除测试记录'); return; }
       if (data.status === 'done') report(data);
       else question(data);
       const notice = {apply:'已应用所选方案', collect:'已归入并启用过筛补漏词本，取消该册分级筛选', undo:'已处理排期撤销'}[name];
@@ -152,14 +163,22 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
             <span>${modes[key]}<small>${desc}</small></span></label>`).join('')}
         </div></fieldset>
         <div class="practice-choices" data-options></div>
+        <div class="placement-book-scope" data-book-scope hidden></div>
         <div class="stage-footer"><div class="book-note" role="status" data-note></div>
           <button type="submit" class="btn btn-primary">开始</button></div>
       </form>` : '<div class="book-note">暂停当前进度后，可开始其他测试或恢复更早的场次。</div>'}
       <section class="placement-history"><h3>续测与历史报告</h3>
         ${records.map(row=>`<div class="placement-row"><span>${esc(modes[row.mode])}　${row.count} 题　<small>${esc(new Date(row.created_at).toLocaleString('zh-CN'))}</small></span>
-          <button class="text-btn accent" data-resume="${esc(row.id)}" ${locked && row.status!=='done'?'disabled':''}>${row.status==='done'?'查看报告':'继续作答'} →</button></div>`).join('') || '<div class="book-note">还没有其他测试记录。</div>'}
+          <div class="placement-row-actions">
+            <button class="text-btn accent" data-resume="${esc(row.id)}" ${locked && row.status!=='done'?'disabled':''}>${row.status==='done'?'查看报告':'继续作答'} →</button>
+            <button class="text-btn placement-delete" data-delete="${esc(row.id)}">删除</button>
+          </div></div>`).join('') || '<div class="book-note">还没有其他测试记录。</div>'}
       </section>`;
     root.querySelectorAll('[data-resume]').forEach(b=>b.onclick=()=>action('resume',{run_id:b.dataset.resume}));
+    root.querySelectorAll('[data-delete]').forEach(b=>b.onclick=()=>{
+      const row = records.find(item=>item.id===b.dataset.delete);
+      if (row && confirmDelete(row)) action('delete',{run_id:row.id});
+    });
     if (locked) {
       q('[data-pause]').onclick=()=>action('pause',{run_id:active.id});
       q('[data-resume]').focus();
@@ -168,6 +187,60 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
     if (verify_count) q('[data-verify]').onclick=()=>action('start',{mode:'verify',limit:30,cue:'bridge'});
     const form = q('#placement-form');
     const button = q('[type=submit]');
+    const bookScope = q('[data-book-scope]');
+    const defaultNote = test => (test?'每 6 题调整难度，可提前结算。':'确认每题后更新实测卡排期，首次更新前自动备份。') + ' 不占每日新词额度。缺少所选释义时用桥接语。';
+    let selectedBookIds = new Set(books.map(b => b.id));
+    function syncBookScope(test, unavailable) {
+      if (!test || !books.length) {
+        bookScope.hidden = true;
+        button.disabled = unavailable;
+        return;
+      }
+      bookScope.hidden = false;
+      const countEl = bookScope.querySelector('[data-book-count]');
+      if (countEl) countEl.textContent = `测试词书范围（已选 ${selectedBookIds.size} / ${books.length} 本）`;
+      if (!selectedBookIds.size) {
+        button.disabled = true;
+        q('[data-note]').textContent = '请至少选择一本词书';
+      } else {
+        button.disabled = unavailable;
+        q('[data-note]').textContent = unavailable ? '没有可测级别，请先导入带普通例句的主动默写词书。' : defaultNote(true);
+      }
+    }
+    function renderBookScope() {
+      if (!books.length) { bookScope.innerHTML = ''; return; }
+      bookScope.innerHTML = `<div class="placement-book-head">
+          <span class="book-note" data-book-count>测试词书范围（已选 ${selectedBookIds.size} / ${books.length} 本）</span>
+          <div class="placement-row-actions">
+            <button type="button" class="text-btn" data-books-all>全选</button>
+            <button type="button" class="text-btn" data-books-clear>清空</button>
+          </div>
+        </div>
+        <div class="placement-book-grid">
+          ${books.map(b => `<label class="placement-book-chip">
+            <input type="checkbox" name="book_ids" value="${esc(b.id)}" ${selectedBookIds.has(b.id)?'checked':''}>
+            <span>${esc(b.title)}</span></label>`).join('')}
+        </div>`;
+      const update = () => syncBookScope(form.elements.mode.value==='placement', !levels.length);
+      bookScope.querySelectorAll('[name=book_ids]').forEach(cb => {
+        cb.onchange = () => {
+          if (cb.checked) selectedBookIds.add(cb.value);
+          else selectedBookIds.delete(cb.value);
+          update();
+        };
+      });
+      bookScope.querySelector('[data-books-all]').onclick = () => {
+        selectedBookIds = new Set(books.map(b => b.id));
+        bookScope.querySelectorAll('[name=book_ids]').forEach(cb => { cb.checked = true; });
+        update();
+      };
+      bookScope.querySelector('[data-books-clear]').onclick = () => {
+        selectedBookIds.clear();
+        bookScope.querySelectorAll('[name=book_ids]').forEach(cb => { cb.checked = false; });
+        update();
+      };
+    }
+    renderBookScope();
     function configure() {
       const mode = form.elements.mode.value;
       const test = mode==='placement', screen = mode==='screening';
@@ -184,9 +257,9 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
         </select></label>
         <label>题数（${test?30:1}–120）<input class="input" name="limit" type="number" required min="${test?30:1}" max="120" value="${test?36:30}"></label>`;
       button.textContent = `开始${modes[mode]}`;
-      button.disabled = unavailable;
       q('[data-note]').textContent = unavailable ? (test?'没有可测级别，请先导入带普通例句的主动默写词书。':screen?'暂无可过筛的新词。':'暂无符合条件的长期记忆；已到期卡请到训练页复习。') :
-        (test?'每 6 题调整难度，可提前结算。':'确认每题后更新实测卡排期，首次更新前自动备份。') + ' 不占每日新词额度。缺少所选释义时用桥接语。';
+        defaultNote(test);
+      syncBookScope(test, unavailable);
     }
     form.querySelectorAll('[name=mode]').forEach(radio=>radio.onchange=configure);
     configure();
@@ -196,6 +269,9 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
       const fields = form.elements;
       const options = {mode:fields.mode.value, cue:fields.cue.value, limit:fields.limit.valueAsNumber};
       if (fields.level?.value) options.level=fields.level.value;
+      if (options.mode==='placement' && books.length && selectedBookIds.size && selectedBookIds.size < books.length) {
+        options.book_ids = [...selectedBookIds];
+      }
       if (fields.scope?.value) {
         const selected = fields.scope.selectedOptions[0];
         options[selected.parentElement.label==='按词书'?'book_id':'level']=selected.value;
@@ -394,6 +470,7 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
         ${run.applied && run.mode==='placement'?'<span class="book-note">方案已应用</span>':''}
         ${run.collected?'<span class="book-note">已加入过筛补漏</span>':run.weak_count && run.mode!=='placement'?`<button class="btn" data-collect>将 ${run.weak_count} 个薄弱词加入过筛补漏</button>`:''}
         ${run.can_undo?'<button class="text-btn accent" data-undo>撤销本场排期</button>':''}
+        <button class="text-btn placement-delete" data-delete="${esc(run_id)}">删除记录</button>
       </div><button class="btn btn-primary" data-home>返回测试首页</button></div>`;
     const form = q('#placement-apply');
     if (form) {
@@ -411,6 +488,9 @@ export function placementView({lang, exit, isCurrent, specialChars, autoSizeInpu
     if (q('[data-collect]')) q('[data-collect]').onclick=()=>action('collect',{run_id});
     if (q('[data-undo]')) q('[data-undo]').onclick=()=>{
       if (confirm('仅撤销本场尚未被后续学习或校准更新的卡片排期，不撤销补漏收藏或词书启停。继续？')) action('undo',{run_id});
+    };
+    if (q('[data-delete]')) q('[data-delete]').onclick=()=>{
+      if (confirmDelete(run)) action('delete',{run_id});
     };
     window.scrollTo(0,0);
   }

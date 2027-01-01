@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, Query
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -25,6 +25,8 @@ from app.core.progression import prior_state
 from app.core.practice import Practice, PracticeRequest, PracticeAction, PracticeRef
 from app.core.session import SessionManager
 from app.core.training import recent_recall
+from app.core.learning_audit import audit_database, format_report
+from app.core.maintenance import prune_backups, storage_status, vacuum_databases
 from app.core.usages import bridge_gloss
 from app.paths import FRONTEND_DIR
 from app.plugins.registry import registry
@@ -201,6 +203,11 @@ class MemberInput(BaseModel):
 class QuotePreferencePatch(BaseModel):
     quote_category: QuoteCategoryFilter | None = None
     pinned_quote_id: str | None = None
+
+
+class BackupPruneReq(BaseModel):
+    scope: Literal["profile", "shared"] = "profile"
+    keep_latest: int = Field(default=2, ge=1, le=50)
 
 
 # ------------------------------------------------------------------
@@ -414,6 +421,12 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
             return sessions.submit_recognition(**req.model_dump())
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+    @app.get('/api/practice/filters')
+    def practice_filters(lang: str):
+        if not registry.has(lang):
+            raise HTTPException(400, '未安装该语种')
+        return practice.mistake_summary(lang)
 
     @app.post('/api/practice/start')
     def start_practice(req: PracticeRequest):
@@ -726,6 +739,25 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
             "recall": recent_recall(database,active_lang),
         }
 
+    @app.get("/api/stats/audit")
+    def stats_audit(lang: str | None = None, days: int = 30) -> dict[str, Any]:
+        if days < 1 or days > 365:
+            raise HTTPException(status_code=400, detail="days 需在 1–365 之间")
+        target_lang = "all" if lang == "all" else _pick_single_lang(lang, None)
+        profile_meta = {"id": "current", "name": "当前档案", "kind": "unknown"}
+        profiles = getattr(app.state, "profiles", None)
+        profile_id = getattr(app.state, "profile_id", None)
+        if profiles is not None and profile_id is not None:
+            try:
+                profile_meta = next(
+                    (p for p in profiles.list() if p["id"] == profile_id),
+                    profile_meta,
+                )
+            except Exception:
+                pass
+        report = audit_database(database, profile_meta=profile_meta, lang=target_lang, days=days)
+        return {**report, "markdown": format_report(report)}
+
     @app.get("/api/backup/export")
     def export_backup() -> dict[str, Any]:
         return database.export_user_backup()
@@ -866,6 +898,26 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
     def audio_status() -> dict[str, Any]:
         return audio.get_status()
 
+    @app.get("/api/maintenance/storage")
+    def maintenance_storage() -> dict[str, Any]:
+        return storage_status(database)
+
+    @app.post("/api/maintenance/backups/prune")
+    def maintenance_backups_prune(req: BackupPruneReq) -> dict[str, Any]:
+        try:
+            return prune_backups(database, scope=req.scope, keep_latest=req.keep_latest)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail=f"清理旧快照失败：{exc}") from exc
+
+    @app.post("/api/maintenance/vacuum")
+    def maintenance_vacuum() -> dict[str, Any]:
+        try:
+            return vacuum_databases(database)
+        except (RuntimeError, sqlite3.Error, OSError) as exc:
+            raise HTTPException(status_code=409, detail=f"整理数据库失败：{exc}") from exc
+
     @app.get('/api/audio/guide')
     def audio_guide() -> dict[str, str]:
         guide = fe_dir.parent / 'docs' / '外部音频生成器下载与导入教程.md'
@@ -890,6 +942,20 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
         else:
             html = injected + html
         return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/favicon.ico", include_in_schema=False)
+    def serve_favicon_ico() -> Response:
+        icon_path = fe_dir / "favicon.ico"
+        if not icon_path.is_file():
+            return Response(status_code=404)
+        return FileResponse(icon_path, media_type="image/x-icon")
+
+    @app.get("/favicon.png", include_in_schema=False)
+    def serve_favicon_png() -> Response:
+        icon_path = fe_dir / "favicon.png"
+        if not icon_path.is_file():
+            return Response(status_code=404)
+        return FileResponse(icon_path, media_type="image/png")
 
     if (fe_dir / "css").exists():
         app.mount("/css", StaticFiles(directory=str(fe_dir / "css")), name="css")

@@ -71,3 +71,20 @@ def test_vbook_legacy_and_network_roundtrip():
     current=encode_book(meta,[entry],clusters)
     assert decode_book(current)==decode_book(legacy)
     assert decode_book_full(current)[2][0]['cluster_id']=='fixture.cluster'
+
+
+def test_german_explicit_groups_only_compare_direct_neighbours(tmp_path):
+    store = RelationStore(tmp_path/'relations.db')
+    members = [dict(anchor=k, headword=w, member_ref=dict(sense_uid='de.'+k, usage_id='u1'))
+               for k,w in zip('abc', ('schützen','sichern','speichern'))]
+    group = dict(cluster_id='de.poly', kind='Subgroup', lang='de', members=members,
+                 condition='Sicherheit', explicit_only=True,
+                 relations=[{'from':a,'to':b,'type':'near'} for a,b in [('b','a'),('b','c')]])
+    store.import_book('fixture.de','1',[group])
+    installed = {'de.a','de.b','de.c'}
+    for index,expected in enumerate([{'schützen','sichern'}, {'schützen','sichern','speichern'}, {'sichern','speichern'}]):
+        [visible] = store.visible_groups(members[index]['member_ref'], 'de', installed)
+        assert {m['headword'] for m in visible['members']} == expected
+    assert not store.visible_groups(members[0]['member_ref'], 'de', installed-{'de.b'})
+    assert derive(store,member_ref=members[0]['member_ref'],target='schützen',lang='de',
+                  sentence=None,candidate='speichern').verdict=='unknown'

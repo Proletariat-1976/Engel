@@ -34,7 +34,12 @@ DE_ARTICLES = {
     "ein", "eine", "einen", "einem", "einer", "eines",
 }
 DE_NOM_ARTICLES = {"der", "die", "das"}
-DE_STRONG_VERBS = {"strong", "mixed", "irregular", "modal"}
+DE_DRILL_VERB_LABELS = {
+    "strong": "强变化动词",
+    "mixed": "混合变化动词（不规则弱变化）",
+    "irregular": "不规则动词",
+    "modal": "情态动词",
+}
 DE_PRINCIPAL_PART_KEYS = ("pres_3sg", "praeteritum", "perfekt_aux", "partizip_ii")
 DE_PERFECT_AUX_FORMS = {
     "haben", "habe", "hast", "hat", "habt", "hatte", "hattest", "hatten", "hattet",
@@ -115,16 +120,16 @@ class GermanPlugin(LanguagePlugin):
     supports_ascii_grading = True
 
     @staticmethod
-    def is_strong_verb(entry: EntryItem) -> bool:
+    def has_irregular_forms(entry: EntryItem) -> bool:
         return (not entry.morphology.get("gender")
-                and entry.morphology.get("verb_class") in DE_STRONG_VERBS)
+                and entry.morphology.get("verb_class") in DE_DRILL_VERB_LABELS)
 
     def _verb_form_error_tag(self, entry: EntryItem) -> str:
-        if not self.is_strong_verb(entry):
+        if not self.has_irregular_forms(entry):
             return "tense_error"
-        if entry.morphology.get("verb_class") == "irregular":
-            return "irregular_verb_error"
-        return "strong_verb_stem_error"
+        if entry.morphology.get("verb_class") == "strong":
+            return "strong_verb_stem_error"
+        return "irregular_verb_error"
 
     @staticmethod
     def has_root_reference(entry: EntryItem) -> bool:
@@ -145,7 +150,7 @@ class GermanPlugin(LanguagePlugin):
 
     def supports_form_drill(self, entry: EntryItem) -> bool:
         morph = entry.morphology
-        return (self.is_strong_verb(entry) and entry.entry_type == "word_sense"
+        return (self.has_irregular_forms(entry) and entry.entry_type == "word_sense"
                 and "+" not in entry.headword
                 and morph.get("perfekt_aux") in ("hat", "ist")
                 and all(isinstance(morph.get(key), str) and morph[key].strip() for key in DE_PRINCIPAL_PART_KEYS)
@@ -158,9 +163,9 @@ class GermanPlugin(LanguagePlugin):
         inf = morph.get("infinitive") or entry.headword
         gloss = bridge_gloss(entry) or entry.gloss_l2
         gloss_note = f"（{gloss}）" if gloss else ""
-        verb_label = "不规则动词" if morph.get("verb_class") == "irregular" else "强变化动词"
+        verb_label = DE_DRILL_VERB_LABELS[morph["verb_class"]]
         return (
-            f"{verb_label}四主干专项 —— 原型 {inf}{gloss_note}，请补齐三项核心主干：",
+            f"{verb_label} · 不定式 {inf}{gloss_note}，请补齐三项核心主干：",
             [
                 {
                     "key": "pres_3sg",
@@ -182,6 +187,11 @@ class GermanPlugin(LanguagePlugin):
                 },
             ],
         )
+
+    def form_drill_speech(self, entry: EntryItem) -> str:
+        infinitive = entry.morphology.get('infinitive') or entry.headword
+        _, fields = self._get_form_drill_fields(entry)
+        return ', '.join([infinitive, *(field['expected'] for field in fields)]) + '.'
 
     def build_stage0_preview(
         self, entry: EntryItem, root_entry: EntryItem | None = None
@@ -244,6 +254,7 @@ class GermanPlugin(LanguagePlugin):
             "etymology_note": entry.etymology_note,
             "cognates": entry.cognates,
             "verb_class": morph.get("verb_class"),
+            "verb_class_label": DE_DRILL_VERB_LABELS.get(morph.get("verb_class")),
             "infinitive": morph.get("infinitive"),
             "separable": bool(morph.get("separable")),
             "prefix": morph.get("prefix"),
@@ -813,13 +824,13 @@ class GermanPlugin(LanguagePlugin):
 
         # Grade the same Perfekt pair identically across one or two blanks. Keep
         # the original slots for feedback and relations. A lone hat/ist is lexical.
-        strong = self.is_strong_verb(entry)
+        irregular = self.has_irregular_forms(entry)
         morph = entry.morphology
         slots = expected[0].split() if len(expected) == 1 else expected
         participle = str(morph.get('partizip_ii') or '').strip().lower()
         # Regular verbs may supply the participle only in the example itself.
         if (len(slots) == 2 and strip_edge_punct(slots[0]).lower() in DE_PERFECT_AUX_FORMS
-                and (strong or morph.get('verb_class') == 'regular')
+                and (irregular or morph.get('verb_class') == 'regular')
                 and strip_edge_punct(slots[1]).lower() != morph.get('prefix')
                 and (not participle or strip_edge_punct(slots[1]).lower() == participle)):
             if len(expected) == 1:
@@ -926,7 +937,7 @@ class GermanPlugin(LanguagePlugin):
 
         if has_content_hit and ("form_slip" in verdicts or len(graded_slots) > 1):
             verb_form_error = self._verb_form_error_tag(entry) in all_tags
-            trigger_drill = strong and (verb_form_error or "aux_verb_error" in all_tags)
+            trigger_drill = irregular and (verb_form_error or "aux_verb_error" in all_tags)
             full_expected = " ... ".join(expected)
             detail = f"词义正确，形式应为：{full_expected}。"
             if "gender_error" in all_tags or "missing_article" in all_tags:

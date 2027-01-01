@@ -10,15 +10,16 @@
 
 | 词书 | 版本 | 词卡 | 关系组 | 词根关系 | 英德同源 |
 |---|---|---:|---:|---:|---:|
-| [English-A1](English-A1.vbook) | 2.6.2 | 1069 | 748 | 256 | 210 |
-| [English-A2](English-A2.vbook) | 2.6.2 | 1314 | 1258 | 546 | 96 |
-| [English-B1](English-B1.vbook) | 2.6.2 | 2251 | 1805 | 1103 | 92 |
-| [English-B2](English-B2.vbook) | 2.6.2 | 2450 | 1927 | 1161 | 57 |
-| [English-C1](English-C1.vbook) | 2.6.1 | 1927 | 3091 | 1062 | 24 |
-| [English-C2](English-C2.vbook) | 2.6.1 | 933 | 1321 | 546 | 6 |
-| [German-A1](German-A1.vbook) | 2.6.1 | 850 | 169 | — | — |
-| [German-A2](German-A2.vbook) | 2.6.1 | 1180 | 342 | — | — |
-| [German-B1](German-B1.vbook) | 2.6.1 | 1508 | 1001 | — | — |
+| [English-A1](English-A1.vbook) | 2.6.4 | 1069 | 648 | 254 | 210 |
+| [English-A2](English-A2.vbook) | 2.6.4 | 1314 | 1118 | 542 | 96 |
+| [English-B1](English-B1.vbook) | 2.6.4 | 2251 | 1619 | 1100 | 92 |
+| [English-B2](English-B2.vbook) | 2.6.4 | 2450 | 1872 | 1157 | 57 |
+| [English-C1](English-C1.vbook) | 2.6.4 | 1927 | 3081 | 1060 | 24 |
+| [English-C2](English-C2.vbook) | 2.6.4 | 933 | 1317 | 544 | 6 |
+| [Deutsch-A1](Deutsch-A1.vbook) | 2.6.4 | 850 | 152 | — | — |
+| [Deutsch-A2](Deutsch-A2.vbook) | 2.6.4 | 1180 | 325 | — | — |
+| [Deutsch-B1](Deutsch-B1.vbook) | 2.6.4 | 1508 | 843 | — | — |
 
-* 共 13,482 张词卡。英语各册自带词根及英德同源关系，安装对应德语册后可双向查卡。词根功能及下述修订预览需要 Engel 1.1.0。
-* 每册一个 `.vbook`，直接导入即可。更新时在原册导入新版，选择「预览同来源的释义、音标与词形修订」后核对确认。
+* 共 13,482 张词卡。英语各册自带词根及英德同源关系，安装对应德语册后可双向查卡。请先升级到 Engel 1.1.1，旧程序无法正确执行新版逐句判分条件。
+* 更新前先备份档案，完成未交卷题目，再在原册导入同级新版，点击「预览同来源的释义、音标与词形修订」并核对确认。德语文件名由 German 改为 Deutsch，书号没变。请勿删书或新建同名词书。
+* [升级、保留进度与回退](https://github.com/Proletariat-1976/Engel/blob/v1.1.1/docs/升级指南.md)

@@ -127,6 +127,7 @@ def test_irregular_prompt_selects_only_verb_meanings():
     question = Question(item, None, 'forms')
     assert question.prompt()['gloss']=='花费'
     result = question.evaluate(PracticeAction(round_id='a', index=0, action='reveal'), AppSettings())
+    assert result['form_speech'] == 'cost, cost, cost.'
     assert result['gloss_l2']=='To have a certain price' and result['gloss_bridge']=='花费'
     assert item.gloss_zh=='费用；花费' and item.gloss_l2=='The price'
 
@@ -142,11 +143,16 @@ def test_form_drills_and_retry_do_not_create_or_advance_cards(client):
     assert prompt['labels']==['过去式','过去分词']
     assert prompt['form_prompt']=='write' and prompt['gloss']=='写'
     assert 'wrote' not in str(prompt) and 'written' not in str(prompt)
-    assert action(client,batch,'answer','wrote','written')['verdict']=='exact'
+    retry = action(client,batch,'answer','wrote','writen')
+    assert retry['retry'] and 'form_speech' not in retry
+    result = action(client,batch,'answer','wrote','written')
+    assert result['verdict']=='exact' and result['form_speech']=='write, wrote, written.'
     de = start(client, lang='de', mode='forms')
     assert de['questions']
     for idx,q in enumerate(de['questions']):
-        expected = action(client,de,'reveal',index=idx)['expected']
+        result = action(client,de,'reveal',index=idx)
+        expected = result['expected']
+        assert result['form_speech'] == ', '.join([result['headword'], *expected]) + '.'
         assert len(q['labels'])==len(expected)
         assert action(client,de,'answer',*expected,index=idx)['verdict']=='exact'
     assert snapshot(client)==before
@@ -208,3 +214,91 @@ def test_round_validation_and_retry(client):
     for index in [-1,1]:
         assert client.post('/api/practice/action',json=dict(round_id=batch['round_id'],index=index,
                                                            action='hint')).status_code in (400,422)
+
+
+def test_mistake_practice_scopes_and_filters(client):
+    import json as _json
+    db = client.app.state.db
+    book = db.save_book('de', '错题测试册')
+    now = datetime.now(timezone.utc)
+    d5 = (now - timedelta(days=5)).isoformat()
+    d10 = (now - timedelta(days=10)).isoformat()
+    d40 = (now - timedelta(days=40)).isoformat()
+
+    def make(headword, gloss, level='A1', *, suspended=False, lapses=0, reps=1):
+        entry, card = db.create_custom_entry(dict(
+            lang='de', headword=headword, gloss_zh=gloss, gloss_l2=f'meaning of {headword}',
+            cefr_level=level, contexts=[dict(sentence='Das ist ___.', target_form=headword, blank_answers=[headword])],
+        ), book_id=book)
+        card.reps = reps
+        card.lapses = lapses
+        if suspended:
+            card.lifecycle_state = 'suspended'
+        db.update_card(card)
+        return entry, card
+
+    def add_log(log_id, card_id, reviewed_at, verdict, rating=1, card_type='concept_recall', tags=()):
+        with db._connect_user(write=True) as conn:
+            conn.execute(
+                """INSERT INTO review_logs(id, card_id, reviewed_at, card_type, stage, hint_level,
+                   user_input, verdict, rating, error_tags_json)
+                   VALUES (?, ?, ?, ?, 1, 0, 'x', ?, ?, ?)""",
+                (log_id, card_id, reviewed_at, card_type, verdict, rating, _json.dumps(list(tags))),
+            )
+
+    _, c_recent = make('der Apfel', '苹果', lapses=0)
+    add_log('l_recent', c_recent.card_id, d10, 'miss', rating=1, tags=['spelling_error'])
+
+    _, c_old = make('das Buch', '书', lapses=0)
+    add_log('l_old', c_old.card_id, d40, 'miss', rating=1, tags=['strong_verb_stem_error'])
+
+    e_form, c_form_concept = make('der Tisch', '桌子', lapses=0, reps=0)
+    with db._connect_user(write=True) as conn:
+        conn.execute(
+            """INSERT INTO cards(card_id, entry_source, entry_id, lang, card_type, lifecycle_state,
+               stage, unlocked_tier, fsrs_state_json, lapses, reps, created_at, updated_at)
+               VALUES ('form_tisch', 'custom', ?, 'de', 'form_drill', 'active', 1, 0, '{}', 0, 1, ?, ?)""",
+            (e_form.id, d5, d5),
+        )
+    add_log('l_form', 'form_tisch', d5, 'form_slip', rating=2, card_type='form_drill', tags=['article_error'])
+
+    _, c_high_lapses = make('das Haus', '房子', lapses=2)
+
+    _, c_two_misses = make('die Zeit', '时间', lapses=0)
+    add_log('l_tm1', c_two_misses.card_id, d40, 'miss', rating=1)
+    add_log('l_tm2', c_two_misses.card_id, d40, 'form_slip', rating=2, tags=['strong_verb_stem_error'])
+
+    _, c_susp = make('der Stuhl', '椅子', suspended=True, lapses=3)
+    add_log('l_susp', c_susp.card_id, d5, 'miss', rating=1, tags=['article_error'])
+
+    make('die Katze', '猫', lapses=0, reps=1)  # studied, never missed
+
+    before = snapshot(client)
+
+    summary = client.get('/api/practice/filters?lang=de').raise_for_status().json()
+    assert summary['recent_miss_count'] == 2  # der Apfel + der Tisch (excl. suspended + 40d old)
+    assert summary['high_lapse_count'] == 2   # das Haus (lapses=2) + die Zeit (2 misses)
+    tag_map = {item['tag']: item['count'] for item in summary['error_tags']}
+    assert tag_map == {'article_error': 1, 'spelling_error': 1, 'strong_verb_stem_error': 2}
+
+    assert client.get('/api/practice/filters?lang=invalid').status_code == 400
+    assert client.post('/api/practice/start', json=dict(lang='de', scope='error_tag')).status_code == 400
+    assert client.post('/api/practice/start', json=dict(lang='de', scope='recent_miss', error_tag='article_error')).status_code == 400
+
+    recent = start(client, lang='de', book_id=book, scope='recent_miss', mode='zh', count=20)
+    assert recent['available'] == 2
+    assert {q['gloss'] for q in recent['questions']} == {'苹果', '桌子'}
+
+    high = start(client, lang='de', book_id=book, scope='high_lapse', mode='zh', count=20)
+    assert high['available'] == 2
+    assert {q['gloss'] for q in high['questions']} == {'房子', '时间'}
+
+    by_art = start(client, lang='de', book_id=book, scope='error_tag', error_tag='article_error', mode='zh', count=20)
+    assert by_art['available'] == 1
+    assert by_art['questions'][0]['gloss'] == '桌子'
+
+    by_stem = start(client, lang='de', book_id=book, scope='error_tag', error_tag='strong_verb_stem_error', mode='zh', count=20)
+    assert by_stem['available'] == 2
+    assert {q['gloss'] for q in by_stem['questions']} == {'书', '时间'}
+
+    assert snapshot(client) == before

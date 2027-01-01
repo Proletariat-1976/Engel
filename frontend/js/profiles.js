@@ -14,6 +14,7 @@ export async function bindProfiles(root, openModal) {
       <button id="profile-delete" class="btn btn-sm btn-danger" disabled>删除所选档案</button></div>
     <div class="book-note">切换会重新载入页面，请先保存设置。要删除当前档案，请先切换到要保留的档案。档案之间不设密码。</div>
     <details><summary>新建档案或从备份恢复</summary>
+      <p class="book-note">从旧版升级：在旧程序中点「备份当前档案」，保存 .vprofile 后退出。这里填新名字、选备份、点「恢复为新档案」，再切换进入。词书和进度随档案恢复，无需先装词书。需要更新词书时请在原册预览同来源修订。</p>
       <div class="profile-line"><input id="profile-name" aria-label="新档案名" class="input" maxlength="32" placeholder="新档案名">
         <select id="profile-kind" class="select" aria-label="档案类型"><option value="longterm">长期学习</option><option value="experiment">实验</option></select>
         <button id="profile-create" class="btn btn-sm">新建空白档案</button></div>

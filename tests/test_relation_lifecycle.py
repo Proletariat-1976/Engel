@@ -462,3 +462,187 @@ def test_upgrade_cannot_retire_an_open_turn(db):
     with pytest.raises(ValueError,match='正在作答'):
         install(db,book,packet('A',[item],[],'3'),previous=second)
     assert ctx in db.get_entry('custom',eid).contexts
+
+
+def _forbid_full_rebuild(monkeypatch):
+    def boom(*args, **kwargs):
+        raise AssertionError('unexpected full projection scan or rebuild')
+
+    monkeypatch.setattr(RelationStore, '_projection_digest', staticmethod(boom))
+    monkeypatch.setattr(RelationStore, '_materialize', boom)
+
+
+def _assert_init_skips_rebuild(db, monkeypatch):
+    with monkeypatch.context() as m:
+        _forbid_full_rebuild(m)
+        db.init_all()
+
+
+def test_clean_reopen_and_scope_changes_skip_full_rebuild(db, monkeypatch):
+    from app.core.session import SessionManager
+    a, b = db.save_book('en', 'A'), db.save_book('en', 'B')
+    bank, = install(db, a, packet('A', [word('bank', 'I see the ___.')], []))['created_ids']
+    edge, = install(db, b, packet('B', [word('edge')], [group('bank', 'edge')]))['created_ids']
+    db.init_all()
+
+    _assert_init_skips_rebuild(db, monkeypatch)
+
+    # Normal study review and enabled/level toggles must keep projection clean.
+    card = db.get_card_by_entry('custom', bank, 'concept_recall')
+    sm = SessionManager(db)
+    sm.set_card_suspended(db.get_card_by_entry('custom', edge, 'concept_recall').card_id, True)
+    sm.complete_stage0(card.card_id)
+    cue = sm.next_item(lang='en')['cue']
+    sm.submit_answer(card.card_id, cue['context_id'], cue['mode'], ['bank'])
+    db.update_book_scope('en', {b: False})
+    db.save_book('en', 'B', b, True, 'A2')
+    _assert_init_skips_rebuild(db, monkeypatch)
+
+
+def test_incremental_mutators_preserve_clean_projection(db, monkeypatch):
+    a, b = db.save_book('en', 'A'), db.save_book('en', 'B')
+    bank, = install(db, a, packet('A', [word('bank', 'I see the ___.')], []))['created_ids']
+    edge, = install(db, b, packet('B', [word('edge')], [group('bank', 'edge')]))['created_ids']
+    db.init_all()
+
+    _assert_init_skips_rebuild(db, monkeypatch)
+
+    # create_custom_entry
+    extra, _ = db.create_custom_entry(word('shore', 'Walk on the ___.'), book_id=a)
+    _assert_init_skips_rebuild(db, monkeypatch)
+
+    # add_extra_context
+    ctx = db.add_extra_context('custom', bank, dict(sentence='Look at the ___.', target_form='bank', usage_id='u1'))
+    _assert_init_skips_rebuild(db, monkeypatch)
+    assert any(r['candidate'] == 'edge' for r in db.relations.checks_for(ctx.id))
+
+    # revise_entry & revise_context
+    db.revise_entry(bank, {'ipa': 'bæŋk'})
+    db.revise_context(ctx.id, {'sentence': 'Stare at the ___.'})
+    _assert_init_skips_rebuild(db, monkeypatch)
+    assert any(r['candidate'] == 'edge' for r in db.relations.checks_for(ctx.id))
+
+    # relations.revise
+    revised = group('bank', 'edge')['members']
+    revised[0]['profile'] = 'updated profile'
+    db.relations.revise('g', {'members': revised})
+    _assert_init_skips_rebuild(db, monkeypatch)
+    assert any(m['profile'] == 'updated profile' for m in db.relations.groups_for(ref('bank'))[0]['members'])
+
+    # set_membership
+    db.set_membership(a, 'custom', edge, True)
+    db.set_membership(a, 'custom', edge, False)
+    _assert_init_skips_rebuild(db, monkeypatch)
+
+    # delete_custom_entry
+    assert db.delete_custom_entry(extra.id)
+    _assert_init_skips_rebuild(db, monkeypatch)
+
+    # delete_book
+    db.delete_book(b)
+    _assert_init_skips_rebuild(db, monkeypatch)
+    assert not members(db.relations)
+    assert not db.relations.checks_for(ctx.id)
+
+
+def test_raw_sql_mutation_forces_rebuild_even_after_incremental_op(db):
+    a, b = db.save_book('en', 'A'), db.save_book('en', 'B')
+    bank, = install(db, a, packet('A', [word('bank', 'I see the ___.')], []))['created_ids']
+    edge, = install(db, b, packet('B', [word('edge')], [group('bank', 'edge')]))['created_ids']
+    db.init_all()
+    ctx = db.get_entry('custom', bank).contexts[0]
+
+    # Raw write in relations DB triggers rebuild and restores net_checks.
+    with db.relations._connect() as c:
+        c.execute('DELETE FROM net_checks')
+    db.init_all()
+    assert db.relations.checks_for(ctx.id)
+
+    # Raw write in user DB sets dirty=1; subsequent incremental edit must NOT clear it.
+    with db._connect_user(write=True) as c:
+        c.execute("UPDATE custom_entries SET ipa='raw-ipa' WHERE id=?", (edge,))
+    db.revise_entry(bank, {'ipa': 'bæŋk'})
+    with db._connect_user() as c:
+        assert c.execute('SELECT dirty FROM projection_user_state WHERE id=1').fetchone()[0] == 1
+    db.init_all()
+    rebuilt_edge = next(m for m in db.relations.groups_for(ref('bank'))[0]['members'] if m['headword'] == 'edge')
+    assert rebuilt_edge['ipa'] == 'raw-ipa'
+
+
+def test_token_salt_and_seed_mismatch_trigger_rebuild(db, monkeypatch):
+    a, b = db.save_book('en', 'A'), db.save_book('en', 'B')
+    install(db, a, packet('A', [word('bank', 'I see the ___.')], []))
+    install(db, b, packet('B', [word('edge')], [group('bank', 'edge')]))
+    db.init_all()
+
+    calls = []
+    orig = RelationStore._materialize
+
+    def spy(self, *args, **kwargs):
+        calls.append(args[1])
+        return orig(self, *args, **kwargs)
+
+    monkeypatch.setattr(RelationStore, '_materialize', spy)
+
+    # Token mismatch
+    with db._connect_user(write=True) as c:
+        c.execute("UPDATE projection_user_state SET token='stale-token' WHERE id=1")
+    db.init_all()
+    assert calls
+    calls.clear()
+
+    # Salt mismatch
+    with db.relations._connect() as c:
+        c.execute("UPDATE projection_state SET salt='projection-old' WHERE id=1")
+    db.init_all()
+    assert calls
+    calls.clear()
+
+    # Seed DB change
+    with db.relations._connect() as c:
+        c.execute("UPDATE projection_state SET seed_digest='old-seed-digest' WHERE id=1")
+    db.init_all()
+    assert calls
+
+
+def test_legacy_projection_cache_migrates_once_without_rematerializing(db, monkeypatch):
+    a, b = db.save_book('en', 'A'), db.save_book('en', 'B')
+    install(db, a, packet('A', [word('bank', 'I see the ___.')], []))
+    install(db, b, packet('B', [word('edge')], [group('bank', 'edge')]))
+    db.init_all()
+
+    # Simulate legacy profile: projection_cache populated, projection_state uninitialized.
+    with db._connect_user(write=True) as c:
+        db.relations.attach(c)
+        digest = RelationStore._projection_digest(c)
+        c.execute('INSERT OR REPLACE INTO network.projection_cache VALUES (1, ?)', (digest,))
+        c.execute("UPDATE network.projection_state SET dirty=1, token='', salt='', seed_digest='' WHERE id=1")
+        c.execute("UPDATE main.projection_user_state SET dirty=1, token='' WHERE id=1")
+
+    def no_materialize(*args, **kwargs):
+        raise AssertionError('legacy matching cache must not rematerialize')
+
+    monkeypatch.setattr(RelationStore, '_materialize', no_materialize)
+    db.init_all()
+
+    with db.relations._connect() as c:
+        assert c.execute('SELECT 1 FROM projection_cache WHERE id=1').fetchone() is None
+        row = c.execute('SELECT dirty, token, salt FROM projection_state WHERE id=1').fetchone()
+        assert row['dirty'] == 0 and row['token'] and row['salt']
+
+    _forbid_full_rebuild(monkeypatch)
+    db.init_all()
+
+
+def test_profile_restore_rebuilds_once_then_skips(db, tmp_path, monkeypatch):
+    a, b = db.save_book('en', 'A'), db.save_book('en', 'B')
+    install(db, a, packet('A', [word('bank', 'I see the ___.')], []))
+    install(db, b, packet('B', [word('edge')], [group('bank', 'edge')]))
+    with archive.export(db) as snapshot:
+        other = DatabaseManager(tmp_path / 'r' / 'seed.db', tmp_path / 'r' / 'user.db', tmp_path / 'empty')
+        other.init_all()
+        archive.restore(other, snapshot)
+        assert members(other.relations) == ['en.bank', 'en.edge']
+
+        _forbid_full_rebuild(monkeypatch)
+        other.init_all()

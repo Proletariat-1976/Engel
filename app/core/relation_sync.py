@@ -133,7 +133,7 @@ def revise_entry(db,eid,patch):
     allowed = {'ipa','gloss_zh','gloss_l2','etymology_note','morphology','cognates'}
     if not patch or patch.keys()-allowed:
         raise ValueError('不允许修改词条身份或未支持的字段')
-    with db.study_transaction() as c:
+    with db.study_transaction() as c, db.relations.preserving_clean(c):
         uid = _editable(c,eid)
         entry = db.get_entry('custom',eid)
         updated = type(entry).model_validate({**entry.model_dump(),**patch},strict=True)
@@ -156,7 +156,7 @@ def revise_context(db,context_id,patch):
     allowed = {'sentence','target_form','blank_answers','translation_zh','translation_en','collocation_hint','tense_hint','usage_id','subgroup_id'}
     if not patch or patch.keys()-allowed:
         raise ValueError('不允许修改例句身份或未支持的字段')
-    with db.study_transaction() as c:
+    with db.study_transaction() as c, db.relations.preserving_clean(c):
         row = c.execute('''SELECT x.*,n.payload FROM custom_contexts x LEFT JOIN context_meta n ON n.context_id=x.id
             WHERE x.id=? AND coalesce(json_extract(n.payload,'$._retired'),0)=0''',
             (context_id,)).fetchone()

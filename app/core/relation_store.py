@@ -11,13 +11,15 @@ import json
 import re
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Literal
 
 RelationType = Literal['equiv', 'near', 'narrower_of', 'confusable']
 LOCK_STATES = {'allow', 'deny', 'pin_note'}
 HISTORY_STATES = {'confirmed_allow', 'confirmed_deny', 'unknown'}
+PROJECTION_SALT = 'projection-3'
+NET_WATCHED_TABLES = ('net_sources', 'net_edits', 'net_groups', 'net_checks', 'net_refs')
 
 
 def _json(value: Any) -> str:
@@ -144,6 +146,27 @@ def validate_network(data: dict[str, Any], *, partial=False) -> dict[str, Any]:
                 for key in ('only_sentences', 'bound_sentences', 'excluded_sentences')
             ) or not set(rules.get('bound_sentences', ())) <= set(rules.get('only_sentences', ())):
                 raise ValueError('无效的题槽条件')
+            for field in ('only_slots', 'skip_slots', 'skip_bare_for'):
+                if field not in rules:
+                    continue
+                values = rules[field]
+                anchors = {m.get('anchor') for m in normalized_members}
+                if (lang != 'en' or kind != 'Subgroup' or record is raw or not isinstance(values, list)
+                        or not all(isinstance(v, str) and (bool(v.strip()) and v in anchors if field == 'skip_bare_for'
+                                   else re.fullmatch('[0-9a-f]{64}', v)) for v in values)):
+                    raise ValueError('无效的英语用法对条件')
+            if 'skip_slots' in rules and record.get('type') not in ('narrower_of', 'confusable'):
+                raise ValueError('只有范围和易混关系可设置逐句豁免')
+            if 'only_slots' in rules and record.get('type') not in ('near', 'equiv'):
+                raise ValueError('只有近义和等义关系可设置逐句准入')
+            if 'slot_forms' in rules:
+                forms = rules['slot_forms']
+                if ('only_slots' not in rules or not isinstance(forms, dict)
+                        or not forms.keys() <= set(rules['only_slots'])
+                        or any(not isinstance(words, list) or not words or not all(
+                            isinstance(w, str) and w and answer_key(w) == w for w in words)
+                            for words in forms.values())):
+                    raise ValueError('无效的逐句候选词形')
         if 'explicit_only' in raw and (kind != 'Subgroup' or type(raw['explicit_only']) is not bool):
             raise ValueError('explicit_only 必须是可替换子组的布尔值')
         for rel in rels:
@@ -179,6 +202,12 @@ def _combine(parts):
     first = parts[0]
     members, edges = {}, {}
     for part in parts:
+        # Older shared English copies can still carry the retired Family or
+        # an all-to-all edge during a rolling upgrade. A revised explicit
+        # group describes its entire membership and replaces that snapshot.
+        if (first['lang']=='en' and first.get('explicit_only') and part['version'] < first['version']
+                and (part['lang'],part['kind']) == (first['lang'],first['kind'])):
+            continue
         if any(part.get(k) != first.get(k) for k in ('kind','lang','family_id')):
             raise ValueError('同一 cluster_id 的语种、层级或父组冲突')
         for key, member in _members(part).items():
@@ -253,7 +282,22 @@ class RelationStore:
                 CREATE TABLE IF NOT EXISTS entry_baselines(
                     entry_key TEXT PRIMARY KEY, payload_hash TEXT NOT NULL, user_edited INTEGER NOT NULL DEFAULT 0);
                 CREATE TABLE IF NOT EXISTS projection_cache(id INTEGER PRIMARY KEY, digest TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS projection_state(
+                    id INTEGER PRIMARY KEY CHECK(id=1),
+                    dirty INTEGER NOT NULL DEFAULT 1,
+                    token TEXT NOT NULL DEFAULT '',
+                    salt TEXT NOT NULL DEFAULT '',
+                    seed_digest TEXT NOT NULL DEFAULT ''
+                );
             ''')
+            c.execute("INSERT OR IGNORE INTO projection_state(id, dirty, token, salt, seed_digest) VALUES (1, 1, '', '', '')")
+            for tbl in NET_WATCHED_TABLES:
+                for op, event in (('ins', 'INSERT'), ('upd', 'UPDATE'), ('del', 'DELETE')):
+                    c.execute(f'''CREATE TRIGGER IF NOT EXISTS trg_net_proj_{op}_{tbl} AFTER {event} ON {tbl}
+                        WHEN (SELECT dirty FROM projection_state WHERE id=1)=0
+                        BEGIN
+                            UPDATE projection_state SET dirty=1 WHERE id=1;
+                        END''')
 
     @contextmanager
     def _connect(self):
@@ -392,8 +436,8 @@ class RelationStore:
     @staticmethod
     def _projection_digest(c):
         # Reuse only a complete, unchanged projection, never a restored source-only
-        # archive. Bump the salt when form projection or binding semantics change.
-        digest = hashlib.sha256(b'projection-3')
+        # archive. Bump PROJECTION_SALT when form projection or binding semantics change.
+        digest = hashlib.sha256(PROJECTION_SALT.encode())
         for table in ('net_sources','net_edits','net_groups','net_checks','net_refs','sense_index',
                       'sense_aliases','lemmas','book_entries','book_contexts','context_meta',
                       'custom_entries','custom_contexts','lex.entries','lex.contexts'):
@@ -402,7 +446,53 @@ class RelationStore:
                 digest.update(repr(tuple(row)).encode())
         return digest.hexdigest()
 
-    def rebuild(self):
+    @staticmethod
+    def _seed_digest(c) -> str:
+        digest = hashlib.sha256(PROJECTION_SALT.encode())
+        for table in ('lex.entries', 'lex.contexts'):
+            digest.update(table.encode())
+            for row in c.execute(f'SELECT * FROM {table} ORDER BY rowid'):
+                digest.update(repr(tuple(row)).encode())
+        return digest.hexdigest()
+
+    def _is_clean(self, c) -> bool:
+        if not self.db:
+            return False
+        net = c.execute('SELECT dirty, token, salt, seed_digest FROM network.projection_state WHERE id=1').fetchone()
+        user = c.execute('SELECT dirty, token FROM main.projection_user_state WHERE id=1').fetchone()
+        return bool(
+            net and user
+            and net['dirty'] == 0 and user['dirty'] == 0
+            and net['token'] and net['token'] == user['token']
+            and net['salt'] == PROJECTION_SALT
+            and net['seed_digest'] == self._seed_digest(c)
+        )
+
+    def _mark_clean(self, c) -> None:
+        if not self.db:
+            return
+        token = uuid.uuid4().hex
+        seed_sig = self._seed_digest(c)
+        c.execute(
+            'UPDATE network.projection_state SET dirty=0, token=?, salt=?, seed_digest=? WHERE id=1',
+            (token, PROJECTION_SALT, seed_sig),
+        )
+        c.execute('UPDATE main.projection_user_state SET dirty=0, token=? WHERE id=1', (token,))
+        c.execute('DELETE FROM network.projection_cache WHERE id=1')
+
+    @contextmanager
+    def preserving_clean(self, conn):
+        """Re-stamp projection state after an atomic incremental sync iff clean beforehand."""
+        if not self.db:
+            yield
+            return
+        self.attach(conn)
+        clean = self._is_clean(conn)
+        yield
+        if clean:
+            self._mark_clean(conn)
+
+    def rebuild(self, *, force: bool = False):
         with self.writing() as c:
             if self.db and c.execute('''SELECT 1 FROM net_books n LEFT JOIN books b ON b.id=n.local_id
                     WHERE n.local_id!='' AND b.id IS NULL LIMIT 1''').fetchone():
@@ -410,11 +500,17 @@ class RelationStore:
             if c.execute('''SELECT 1 FROM net_sources s LEFT JOIN net_books b USING(local_id,source_uid)
                             WHERE b.local_id IS NULL LIMIT 1''').fetchone():
                 raise ValueError('关系组缺少来源')
-            cacheable = self.db and c.execute('SELECT 1 FROM net_sources LIMIT 1').fetchone()
-            if cacheable:
-                cached = c.execute('SELECT digest FROM projection_cache WHERE id=1').fetchone()
-                if cached and cached[0]==self._projection_digest(c):
+            if not force and self.db:
+                if self._is_clean(c):
                     return
+                cacheable = bool(c.execute('SELECT 1 FROM net_sources LIMIT 1').fetchone())
+                if cacheable:
+                    st = c.execute('SELECT token FROM network.projection_state WHERE id=1').fetchone()
+                    if st and not st[0]:
+                        cached = c.execute('SELECT digest FROM network.projection_cache WHERE id=1').fetchone()
+                        if cached and cached[0] == self._projection_digest(c):
+                            self._mark_clean(c)
+                            return
             for row in c.execute('SELECT cluster_id,source_uid,payload FROM net_sources'):
                 part = validate_network({'clusters':[json.loads(row[2])]},partial=True)['clusters'][0]
                 if (part['cluster_id'],part['source_book_uid']) != (row[0],row[1]):
@@ -422,14 +518,14 @@ class RelationStore:
             ids = [r[0] for r in c.execute('''SELECT cluster_id FROM net_sources UNION SELECT cluster_id FROM net_edits
                                              UNION SELECT cluster_id FROM net_refs UNION SELECT cluster_id FROM net_groups''')]
             self.refresh(c,clusters=ids)
-            if cacheable:
-                c.execute('INSERT OR REPLACE INTO projection_cache VALUES(1,?)',(self._projection_digest(c),))
+            if self.db:
+                self._mark_clean(c)
 
     def import_book(self, book_uid, version, clusters, *, local_id='', conn=None, touched=(), excluded=()):
         from app.core.exchange import _uid
         _uid(book_uid)
         valid = validate_network({'clusters':clusters})['clusters']
-        with self.writing(conn) as c:
+        with self.writing(conn) as c, (self.preserving_clean(c) if conn is None else nullcontext()):
             old_book = c.execute('SELECT book_version FROM net_books WHERE local_id=? AND source_uid=?',
                                  (local_id,book_uid)).fetchone()
             previous = dict(c.execute('SELECT cluster_id,payload FROM net_sources WHERE local_id=? AND source_uid=?',
@@ -496,11 +592,11 @@ class RelationStore:
         return sum(not c.execute('SELECT 1 FROM net_groups WHERE cluster_id=?',(cid,)).fetchone() for cid in affected)
 
     def uninstall_book(self, book_uid):
-        with self.writing() as c:
+        with self.writing() as c, self.preserving_clean(c):
             return self._remove(c,'source_uid',book_uid)
 
     def unlink_book(self, local_book_id, *, conn=None):
-        with self.writing(conn) as c:
+        with self.writing(conn) as c, (self.preserving_clean(c) if conn is None else nullcontext()):
             return self._remove(c,'local_id',local_book_id)
 
     def link_book(self, local_book_id, source_book_uid):
@@ -530,7 +626,7 @@ class RelationStore:
             return [_combine(items) for items in parts.values()]
 
     def revise(self, cluster_id, patch):
-        with self.writing() as c:
+        with self.writing() as c, self.preserving_clean(c):
             row = c.execute('SELECT payload FROM net_groups WHERE cluster_id=?',(cluster_id,)).fetchone()
             if not row:
                 raise ValueError('关系组不存在')
@@ -609,6 +705,18 @@ class RelationStore:
                     not member_ref.get('usage_id') or ref['usage_id']==member_ref['usage_id'])
             if not any(map(current,members)):
                 continue
+            kinds = {edge['type'] for edge in group['relations']}
+            if group.get('explicit_only'):
+                # A polysemous intermediary does not make its neighbours
+                # interchangeable. Use the same directed pairs as grading.
+                from app.core.relations import _pairs
+                targets = [m for m in members if current(m)]
+                linked = [pair for target in targets for other in members if other is not target
+                          for pair in _pairs(group, target, other, '')]
+                if not linked:
+                    continue
+                members = [m for m in members if any(m is p.target or m is p.candidate for p in linked)]
+                kinds = {p.kind for p in linked}
             # A title or a profile can itself name a filtered member. Do not
             # expose hidden endpoints, raw condition rules or their metadata.
             shown = {m.get('headword','').lower() for m in members}
@@ -623,7 +731,6 @@ class RelationStore:
                 row.update(member_ref={k:m['member_ref'][k] for k in ('sense_uid','usage_id')},current=current(m),
                            profile=clean(m.get('profile')),cue_tag=clean(m.get('cue_tag')),gloss_zh=clean(m.get('gloss_zh')))
                 display.append(row)
-            kinds = {edge['type'] for edge in group['relations']}
             kind = 'family' if group['kind']=='Family' else ('near' if not kinds else next(iter(kinds)) if len(kinds)==1 else 'mixed')
             result.append(dict(kind=group['kind'],relation=kind,title=clean(group.get('title')),
                                condition=clean(group.get('condition')),members=display))

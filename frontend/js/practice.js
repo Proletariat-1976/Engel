@@ -1,8 +1,27 @@
 import { api } from './api.js';
 import { displayGloss, displayTranslation, esc } from './catalog.js';
 import { formHint, readingNotes } from './lexicon.js';
-import { sound } from './audio.js';
+import { feedbackReading, sound } from './audio.js';
 import { answerReady, bindAnswerInput, inComposition } from './answer-input.js';
+
+const ERROR_TAG_LABELS = {
+  article_error: '冠词错误',
+  gender_error: '词性/阴阳中性错误',
+  plural_error: '复数形式错误',
+  case_error: '格位错误',
+  strong_verb_stem_error: '强变化词干错误',
+  verb_conjugation_error: '动词变位错误',
+  separable_prefix_error: '可分前缀错误',
+  irregular_verb_error: '不规则变化错误',
+  tense_error: '时态错误',
+  aux_verb_error: '助动词错误',
+  preposition_error: '介词错误',
+  spelling_error: '拼写错误',
+  capitalization_error: '大小写错误',
+  word_order_error: '词序错误',
+};
+const MISTAKE_SCOPES = new Set(['recent_miss', 'high_lapse', 'error_tag']);
+const tagLabel = tag => ERROR_TAG_LABELS[tag] || tag;
 
 // Own the practice DOM and keyboard handlers. Never reuse the scheduled study state.
 export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoSizeInput, insertAtCursor, showToast}) {
@@ -18,8 +37,9 @@ export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoS
     zh:['桥接释义', '看词书提供的译义想表达，有例句时填空。'],
     forms:lang==='de' ? ['形态专项','练习动词主干。'] : ['不规则变化','看动词原形，写出过去式和过去分词。'],
   };
-  let config = {lang, book_id:bookId, scope:'studied', count:10, mode:'l2'};
+  let config = {lang, book_id:bookId, scope:'studied', error_tag:'', count:10, mode:'l2'};
   let batch, index, correct, revealed, books, previewFirst=true;
+  let filters = {recent_miss_count:0, high_lapse_count:0, error_tags:[]};
   let familyId=rootId || '';
   const header = name => `<div class="stage-crumb"><span class="crumb-accent">${lang.toUpperCase()}　/　自由训练　/　${name}</span>
     <button type="button" class="text-btn" data-exit>返回扉页 →</button></div>`;
@@ -37,13 +57,17 @@ export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoS
   });
   root.innerHTML = header('准备') + '<p>正在读取词书…</p>';
   try {
-    ({books} = await api.books(lang));
+    [{books}, filters] = await Promise.all([
+      api.books(lang),
+      api.practiceFilters(lang).catch(() => ({recent_miss_count:0, high_lapse_count:0, error_tags:[]})),
+    ]);
   } catch (err) {
     if (isCurrent()) q('p').textContent = err.message;
     return;
   }
   if (!isCurrent()) return;
   if (!books.some(b=>b.id===bookId)) config.book_id='';
+  if (!config.error_tag && filters.error_tags?.length) config.error_tag = filters.error_tags[0].tag;
 
   async function loadFamilies(select) {
     try {
@@ -88,25 +112,58 @@ export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoS
           `<label>词书<select name="book_id" class="select"><option value="">当前勾选的词书</option>
             ${books.map(b=>`<option value="${esc(b.id)}" ${config.book_id===b.id?'selected':''}>${esc(b.title)}${b.level?' · '+esc(b.level):''}${b.enabled?'':'（未勾选）'}</option>`).join('')}
           </select></label>
-          <label>范围<select name="scope" class="select"><option value="studied">已练义项</option>
-            <option value="all" ${config.scope==='all'?'selected':''}>全部（含新词）</option></select></label>`}
+          <label>范围<select name="scope" class="select">
+            <option value="studied" ${config.scope==='studied'?'selected':''}>已练义项</option>
+            <option value="all" ${config.scope==='all'?'selected':''}>全部（含新词）</option>
+            <option value="recent_miss" ${config.scope==='recent_miss'?'selected':''}>近期答错（30天 · ${filters.recent_miss_count || 0} 词）</option>
+            <option value="high_lapse" ${config.scope==='high_lapse'?'selected':''}>高频失误（${filters.high_lapse_count || 0} 词）</option>
+            <option value="error_tag" ${config.scope==='error_tag'?'selected':''}>按错因标签</option>
+          </select></label>`}
           <label>题数（1–50）<input name="count" class="input" type="number" min="1" max="50" required value="${config.count}"></label>
         </div>
+        ${family ? '' : `<div class="practice-tag-row" data-error-tag-wrap ${config.scope==='error_tag'?'':'hidden'}>
+          <label>错因标签<select name="error_tag" class="select">
+            ${filters.error_tags?.length ? filters.error_tags.map(item=>
+              `<option value="${esc(item.tag)}" ${config.error_tag===item.tag?'selected':''}>${esc(tagLabel(item.tag))}（${item.count} 词）</option>`).join('')
+              : '<option value="" disabled selected>暂无错因标签记录</option>'}
+          </select></label>
+        </div>`}
         <div class="book-note">${family?'从所有已装词书选题，含未学词和暂停训练的词书。跳过封存项，按义项出题。':'沿用词书的等级筛选，跳过封存和待补全项。单选一本书不会改变勾选状态。'}</div>
         <div class="stage-footer"><span role="status" id="practice-status"></span>
           <button type="submit" class="btn btn-primary">开始自由训练 <kbd>Enter</kbd></button></div>
       </form>`;
     const form=q('form'), button=q('[type=submit]');
+    const tagWrap=q('[data-error-tag-wrap]');
+    const syncTagRow=()=>{
+      if (family || !tagWrap) return;
+      const isTag=form.elements.scope.value==='error_tag';
+      tagWrap.hidden=!isTag;
+      if (isTag && !filters.error_tags?.length) {
+        button.disabled=true;
+        q('#practice-status').textContent='暂无错因标签记录。';
+      } else {
+        button.disabled=false;
+      }
+    };
     if (family) {
       button.disabled=true;
       loadFamilies(form.elements.root_id);
+    } else {
+      form.elements.scope.onchange=()=>{q('#practice-status').textContent='';syncTagRow();};
+      syncTagRow();
     }
     const toggle=q('[data-family-mode]');
     if (toggle) toggle.onclick=()=>{
       config.count=form.elements.count.validity.valid ? form.elements.count.valueAsNumber : config.count;
       config.mode=form.elements.mode.value;
-      if (!family) {config.book_id=form.elements.book_id.value;config.scope=form.elements.scope.value;}
-      else {familyId=form.elements.root_id.value;previewFirst=q('[data-preview-first]').checked;}
+      if (!family) {
+        config.book_id=form.elements.book_id.value;
+        config.scope=form.elements.scope.value;
+        if (form.elements.error_tag) config.error_tag=form.elements.error_tag.value;
+      } else {
+        familyId=form.elements.root_id.value;
+        previewFirst=q('[data-preview-first]').checked;
+      }
       setup(!family);
     };
     form.oninput=()=>{q('#practice-status').textContent='';};
@@ -118,7 +175,14 @@ export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoS
         familyId=data.root_id;
         previewFirst=q('[data-preview-first]').checked;
       }
-      config={...data,lang,count:Number(data.count),...(family?{scope:'family'}:{})};
+      const nextScope = family ? 'family' : data.scope;
+      config={
+        ...data,
+        lang,
+        count:Number(data.count),
+        scope:nextScope,
+        error_tag:nextScope==='error_tag' ? (data.error_tag || '') : '',
+      };
       const controls = form.querySelectorAll('input, select, button');
       controls.forEach(c=>c.disabled=true);
       const status=q('#practice-status');
@@ -126,7 +190,7 @@ export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoS
       try {
         await start();
       } catch(err) {status.textContent=err.message;}
-      finally {controls.forEach(c=>c.disabled=false);}
+      finally {controls.forEach(c=>c.disabled=false);syncTagRow();}
     };
     button.focus();
   }
@@ -136,7 +200,10 @@ export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoS
     if (!isCurrent()) return;
     if (!batch.questions.length) {
       throw Error((batch.skipped ? skipNote() : '当前范围无可练义项。')+
-        (config.scope==='family'?' 请换一个词族或尝试桥接释义。':config.scope==='studied'?' 试试「全部（含新词）」或更换词书。':' 请更换词书或练习方式。'));
+        (config.scope==='family'?' 请换一个词族或尝试桥接释义。'
+          : MISTAKE_SCOPES.has(config.scope)?' 当前词书范围内暂无符合条件的错题，可切换为「当前勾选的词书」或尝试其他范围。'
+          : config.scope==='studied'?' 试试「全部（含新词）」或更换词书。'
+          : ' 请更换词书或练习方式。'));
     }
     index=correct=revealed=0;
     if (config.scope==='family' && previewFirst) await preview(0);
@@ -319,7 +386,7 @@ export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoS
       <div class="crumb-accent">${verb && r.verdict==='miss'?'词形有误':esc(r.title)}</div>
       ${verb?verbPanel(batch.questions[index],r,answers):`<div class="lex-head"><h2>${esc(r.headword)}</h2><span>${esc(r.ipa)}　${[r.pos,gloss].filter(Boolean).map(esc).join(' · ')}</span></div>`}
       <div class="stage-footer-left">
-        <button class="audio-btn" data-say-word>单词 <kbd>5</kbd></button>
+        <button class="audio-btn" data-say-word>${r.form_speech?'全部词形':'单词'} <kbd>5</kbd></button>
         ${r.sentence?'<button class="audio-btn" data-say-line>整句 <kbd>6</kbd></button>':''}
         <button class="audio-btn" data-say-slow>0.8× 慢放 <kbd>7</kbd></button>
       </div>
@@ -333,9 +400,9 @@ export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoS
       <div class="stage-footer"><span class="book-note">本题未写入学习记录</span>
         <button class="btn btn-primary" data-continue>${last?'结束本轮':'下一题'} <kbd>Enter</kbd></button></div></section>`;
     const next=q('[data-continue]');
-    const read=(options={})=>sound.speak(lang,r.sentence || r.headword,r.sentence?'sentence':'word',options);
-    q('[data-say-word]').onclick=()=>sound.speak(lang,r.headword,'word',{force:true});
-    if(r.sentence) q('[data-say-line]').onclick=()=>read({force:true});
+    const read=(options={})=>sound.speak(lang,...feedbackReading(r),options);
+    q('[data-say-word]').onclick=()=>sound.speak(lang,...feedbackReading(r,true),{force:true});
+    if(r.sentence) q('[data-say-line]').onclick=()=>sound.speak(lang,r.sentence,'sentence',{force:true});
     q('[data-say-slow]').onclick=()=>read({force:true,speedOverride:.8});
     if(sound.autoplay && !sound.muted) sound.scheduleAutoplay(170,()=>{
       if(isCurrent() && next.isConnected) read();

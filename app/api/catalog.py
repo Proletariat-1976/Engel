@@ -99,6 +99,7 @@ def _input(req: ImportPreviewReq) -> dict:
         book_id = None
     return dict(raw_text=req.raw_text, default_lang=req.default_lang, book_id=book_id,
                 domain=req.domain, level=req.level, decoded=decoded,
+                **({'prefer_package_target': True} if req.prefer_package_target else {}),
                 **({'revise_fields': True} if req.revise_fields else {}))
 
 

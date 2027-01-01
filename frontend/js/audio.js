@@ -3,6 +3,12 @@
 
 import { api } from "./api.js";
 
+// Keep a revealed paradigm in one cancellable clip, including repeated forms.
+export function feedbackReading(reveal, wordButton = false) {
+  const line = reveal.form_speech || (!wordButton && (reveal.sentence_filled || reveal.sentence));
+  return line ? [line, 'sentence'] : [reveal.headword, 'word'];
+}
+
 export const audioGuide = 'docs/外部音频生成器下载与导入教程.md';
 
 class SoundAndSpeechController {

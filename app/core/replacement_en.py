@@ -165,7 +165,7 @@ def _frame_error(candidate, lemma, right, morph, pos):
 
 def check_english_replacement(sentence, candidate, target, *, ipa='', condition='', part_of_speech='',
                               candidate_lemma='', target_lemma='', candidate_morph=None, target_morph=None,
-                              historical=False):
+                              historical=False, checked_slot=False):
     before, marker, after = sentence.lower().partition('___')
     if not marker or '___' in after:
         return Derivation('unknown','无法按单个英语题槽核对')
@@ -203,7 +203,9 @@ def check_english_replacement(sentence, candidate, target, *, ipa='', condition=
         if (sounds[0].lower() in 'aeiouəɚɝɔɑæɛɪɒʌʊɜɐ') != (left[-1]=='an'):
             return Derivation('miss',f'美音 IPA 与空外冠词 {left[-1]} 冲突')
     tokens = _WORD.findall(answer_key(candidate))
-    if (len(tokens)>1 and right and tokens[-1] in _PREPS and right[0] in _PREPS
+    # A reviewed expression can legitimately finish with a particle before
+    # another preposition (go on with, set up in). All hard checks still apply.
+    if (not checked_slot and len(tokens)>1 and right and tokens[-1] in _PREPS and right[0] in _PREPS
             and not rules.get('required_preposition') and not cm.get('required_preposition')):
         return Derivation('unknown','短语末尾与空外介词相邻，需核对具体语境或使用题槽例外')
     return Derivation('valid_synonym','未发现英语局部形式冲突')

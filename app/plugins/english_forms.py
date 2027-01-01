@@ -28,6 +28,7 @@ COMMON_EN_IRREGULAR_VERBS: dict[str, tuple[str, str]] = {
     "begin": ("began", "begun"),
     "bend": ("bent", "bent"),
     "bet": ("bet", "bet"),
+    "bid": ("bid", "bid"),
     "bind": ("bound", "bound"),
     "bite": ("bit", "bitten"),
     "bleed": ("bled", "bled"),

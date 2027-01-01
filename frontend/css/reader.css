@@ -92,6 +92,9 @@ html:not([data-theme=paper]) {color-scheme:dark}
 .note-row dt,.other-senses {color:var(--sub);font-size:.8rem}
 .note-row dd {margin:0;overflow-wrap:anywhere}
 .note-row dd span {display:block}
+.cognate-group .root-link {white-space:normal}
+.cognate-group b ~ .root-link {font:600 .93em/1.55 var(--font-sans);white-space:nowrap}
+.cognate-group + .cognate-group {margin-top:.25em}
 .note-row b {color:var(--pine);font-weight:600}
 [data-comparison]:empty {display:none}
 .relation-display {margin:.65rem 0 .35rem;text-align:left;font:.94rem/1.55 var(--font-sans);color:var(--text);overflow-wrap:anywhere}
@@ -174,6 +177,14 @@ html:not([data-theme=paper]) {color-scheme:dark}
 .practice-choices {grid-template-columns:2fr 1.3fr 1fr}
 .practice-choices label {display:grid;gap:.45rem;min-width:0}
 .practice-choices select,.practice-choices input {min-width:0;width:100%}
+.practice-tag-row label {display:grid;gap:.45rem;max-width:24rem;font-size:.86rem;color:var(--muted)}
+.practice-tag-row[hidden],.placement-book-scope[hidden] {display:none}
+.placement-book-scope {display:grid;gap:.55rem;padding-top:.2rem}
+.placement-book-head {display:flex;align-items:center;justify-content:space-between;gap:.75rem;flex-wrap:wrap}
+.placement-book-grid {display:flex;flex-wrap:wrap;gap:.5rem}
+.placement-book-chip {display:inline-flex;align-items:center;gap:.42rem;padding:.35rem .68rem;border:1px solid var(--rule);border-radius:.38rem;cursor:pointer;font-size:.88rem;color:var(--text)}
+.placement-book-chip:has(:checked) {border-color:var(--pine);color:var(--pine);background:color-mix(in srgb,var(--pine) 6%,transparent)}
+.placement-book-chip input {accent-color:var(--pine)}
 .practice-choices [data-preview-first] {width:auto;accent-color:var(--pine)}
 .practice .practice-preview {width:100%;margin-block:0}
 .practice .practice-preview h2 {font-family:var(--word-face)}
@@ -196,6 +207,9 @@ html:not([data-theme=paper]) {color-scheme:dark}
 .placement .practice-modes {grid-template-columns:repeat(auto-fit,minmax(min(14rem,100%),1fr))}
 .placement .stage-footer .book-note {flex:1 1 16rem}
 .placement-row {display:flex;align-items:center;justify-content:space-between;gap:.7rem;flex-wrap:wrap;padding-block:.7rem;border-block-end:1px solid var(--rule)}
+.placement-row-actions {display:flex;align-items:center;gap:.85rem}
+.placement-delete {color:var(--muted)}
+.placement-delete:hover {color:var(--err)}
 .placement-history {margin-top:1.1rem}
 .placement-history h3 {font:1.35rem var(--book);margin:0 0 .6rem}
 .placement-history small {color:var(--muted)}

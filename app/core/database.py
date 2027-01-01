@@ -337,6 +337,7 @@ class DatabaseManager(BookStore):
                     migrations.register(conn, 'custom', row['id'], row['lang'], row['headword'])
                 conn.execute("INSERT OR REPLACE INTO schema_meta VALUES('version', ?)",
                              (str(migrations.SCHEMA_VERSION),))
+                conn.execute('UPDATE projection_user_state SET dirty=1 WHERE id=1')
         self.relations.rebuild()
 
     def _compute_seeds_hash(self) -> str:
@@ -964,12 +965,13 @@ class DatabaseManager(BookStore):
         allow_pending: bool = False,
     ) -> tuple[EntryItem, CardRecord | None]:
         with (nullcontext(connection) if connection is not None else self._connect_user(write=True)) as conn:
-            lang = str(payload.get('lang') or '').strip()
-            target = self.target_book(conn, lang, book_id)
-            entry, card = self._create_book_entry(conn, target, payload, skip_stage0, allow_pending)
-            if connection is None:
-                self.relations.refresh(conn, [entry.sense_uid])
-            return entry, card
+            with (self.relations.preserving_clean(conn) if connection is None and self.relations else nullcontext()):
+                lang = str(payload.get('lang') or '').strip()
+                target = self.target_book(conn, lang, book_id)
+                entry, card = self._create_book_entry(conn, target, payload, skip_stage0, allow_pending)
+                if connection is None:
+                    self.relations.refresh(conn, [entry.sense_uid])
+                return entry, card
 
     def _create_book_entry(self, connection, target, payload, skip_stage0, allow_pending):
         recognition = self.book_mode(connection, target) == 'recognition'
@@ -1124,47 +1126,48 @@ class DatabaseManager(BookStore):
 
     def delete_custom_entry(self, entry_id: str) -> bool:
         with self._connect_user(write=True) as uconn:
-            identity = uconn.execute("SELECT sense_uid FROM sense_index WHERE entry_source='custom' AND entry_id=?",(entry_id,)).fetchone()
-            cur = uconn.execute("DELETE FROM custom_entries WHERE id = ?", (entry_id,))
-            if cur.rowcount == 0:
-                return False
-            uconn.execute("DELETE FROM sense_index WHERE entry_source='custom' AND entry_id=?", (entry_id,))
-            uconn.execute("DELETE FROM context_meta WHERE context_id IN (SELECT id FROM custom_contexts WHERE entry_source='custom' AND entry_id=?)", (entry_id,))
-            uconn.execute("DELETE FROM book_entries WHERE entry_source='custom' AND entry_id=?", (entry_id,))
-            ctx_ids = [
-                r["id"]
-                for r in uconn.execute(
-                    "SELECT id FROM custom_contexts WHERE entry_source = 'custom' AND entry_id = ?",
+            with (self.relations.preserving_clean(uconn) if self.relations else nullcontext()):
+                identity = uconn.execute("SELECT sense_uid FROM sense_index WHERE entry_source='custom' AND entry_id=?",(entry_id,)).fetchone()
+                cur = uconn.execute("DELETE FROM custom_entries WHERE id = ?", (entry_id,))
+                if cur.rowcount == 0:
+                    return False
+                uconn.execute("DELETE FROM sense_index WHERE entry_source='custom' AND entry_id=?", (entry_id,))
+                uconn.execute("DELETE FROM context_meta WHERE context_id IN (SELECT id FROM custom_contexts WHERE entry_source='custom' AND entry_id=?)", (entry_id,))
+                uconn.execute("DELETE FROM book_entries WHERE entry_source='custom' AND entry_id=?", (entry_id,))
+                ctx_ids = [
+                    r["id"]
+                    for r in uconn.execute(
+                        "SELECT id FROM custom_contexts WHERE entry_source = 'custom' AND entry_id = ?",
+                        (entry_id,),
+                    ).fetchall()
+                ]
+                if ctx_ids:
+                    ph = ",".join("?" for _ in ctx_ids)
+                    uconn.execute(f"DELETE FROM synonym_whitelist WHERE context_id IN ({ph})", ctx_ids)
+                uconn.execute(
+                    "DELETE FROM custom_contexts WHERE entry_source = 'custom' AND entry_id = ?",
                     (entry_id,),
-                ).fetchall()
-            ]
-            if ctx_ids:
-                ph = ",".join("?" for _ in ctx_ids)
-                uconn.execute(f"DELETE FROM synonym_whitelist WHERE context_id IN ({ph})", ctx_ids)
-            uconn.execute(
-                "DELETE FROM custom_contexts WHERE entry_source = 'custom' AND entry_id = ?",
-                (entry_id,),
-            )
-            card_ids = [
-                r["card_id"]
-                for r in uconn.execute(
-                    "SELECT card_id FROM cards WHERE entry_source = 'custom' AND entry_id = ?",
+                )
+                card_ids = [
+                    r["card_id"]
+                    for r in uconn.execute(
+                        "SELECT card_id FROM cards WHERE entry_source = 'custom' AND entry_id = ?",
+                        (entry_id,),
+                    ).fetchall()
+                ]
+                if card_ids:
+                    ph = ",".join("?" for _ in card_ids)
+                    uconn.execute(f'''DELETE FROM context_meta WHERE json_type(payload,'$._archived_holdout')='object'
+                        AND context_id IN (SELECT context_id FROM review_logs WHERE card_id IN ({ph}))''', card_ids)
+                    uconn.execute(f"DELETE FROM review_logs WHERE card_id IN ({ph})", card_ids)
+                uconn.execute(
+                    "DELETE FROM cards WHERE entry_source = 'custom' AND entry_id = ?",
                     (entry_id,),
-                ).fetchall()
-            ]
-            if card_ids:
-                ph = ",".join("?" for _ in card_ids)
-                uconn.execute(f'''DELETE FROM context_meta WHERE json_type(payload,'$._archived_holdout')='object'
-                    AND context_id IN (SELECT context_id FROM review_logs WHERE card_id IN ({ph}))''', card_ids)
-                uconn.execute(f"DELETE FROM review_logs WHERE card_id IN ({ph})", card_ids)
-            uconn.execute(
-                "DELETE FROM cards WHERE entry_source = 'custom' AND entry_id = ?",
-                (entry_id,),
-            )
-            if identity:
-                self.relations.refresh(uconn,[identity[0]])
-                uconn.execute('DELETE FROM entry_baselines WHERE entry_key=?',(identity[0],))
-            return True
+                )
+                if identity:
+                    self.relations.refresh(uconn,[identity[0]])
+                    uconn.execute('DELETE FROM entry_baselines WHERE entry_key=?',(identity[0],))
+                return True
 
     def add_extra_context(
         self,
@@ -1177,51 +1180,52 @@ class DatabaseManager(BookStore):
             raise ValueError(f"不支持的词条来源: {entry_source}")
         now = utc_now_iso()
         with (nullcontext(connection) if connection is not None else self._connect_user(write=True)) as uconn:
-            if book_id and not uconn.execute('SELECT 1 FROM book_entries WHERE book_id=? AND entry_source=? AND entry_id=?',
-                                             (book_id,entry_source,entry_id)).fetchone():
-                raise ValueError('该义项不属于所选词书')
-            recognition = bool(book_id and self.book_mode(uconn, book_id) == 'recognition')
-            c_item = self._normalize_context_item(entry_source, entry_id, ctx, recognition=recognition)
-            row = uconn.execute('SELECT payload FROM sense_index WHERE entry_source=? AND entry_id=?',
-                                (entry_source, entry_id)).fetchone()
-            if not recognition:
-                usages.for_context(json.loads(row[0]) if row else {}, c_item)
-            if connection is None:
-                self._validate_context_scope(uconn, c_item, book_id, recognition)
-            uconn.execute(
-                """
-                INSERT INTO custom_contexts (
-                    id, entry_source, entry_id, sentence, target_form,
-                    blank_answers_json, inflection_tier, tense_hint,
-                    translation_zh, collocation_hint, valid_synonyms_json,
-                    synonym_notes_json, difficulty, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    c_item.id,
-                    entry_source,
-                    entry_id,
-                    c_item.sentence,
-                    c_item.target_form,
-                    json.dumps(c_item.blank_answers, ensure_ascii=False),
-                    c_item.inflection_tier,
-                    c_item.tense_hint,
-                    c_item.translation_zh,
-                    c_item.collocation_hint,
-                    json.dumps(c_item.valid_synonyms, ensure_ascii=False),
-                    json.dumps(c_item.synonym_notes, ensure_ascii=False),
-                    c_item.difficulty,
-                    now,
-                ),
-            )
-            if book_id:
-                uconn.execute('INSERT INTO book_contexts VALUES(?,?,?,?)', (c_item.id, book_id, entry_source, entry_id))
-            self._save_usage(uconn, c_item)
-            if connection is None:
-                uid = uconn.execute('SELECT sense_uid FROM sense_index WHERE entry_source=? AND entry_id=?',
-                                    (entry_source,entry_id)).fetchone()
-                if uid:
-                    self.relations.refresh(uconn,[uid[0]])
+            with (self.relations.preserving_clean(uconn) if connection is None and self.relations else nullcontext()):
+                if book_id and not uconn.execute('SELECT 1 FROM book_entries WHERE book_id=? AND entry_source=? AND entry_id=?',
+                                                 (book_id,entry_source,entry_id)).fetchone():
+                    raise ValueError('该义项不属于所选词书')
+                recognition = bool(book_id and self.book_mode(uconn, book_id) == 'recognition')
+                c_item = self._normalize_context_item(entry_source, entry_id, ctx, recognition=recognition)
+                row = uconn.execute('SELECT payload FROM sense_index WHERE entry_source=? AND entry_id=?',
+                                    (entry_source, entry_id)).fetchone()
+                if not recognition:
+                    usages.for_context(json.loads(row[0]) if row else {}, c_item)
+                if connection is None:
+                    self._validate_context_scope(uconn, c_item, book_id, recognition)
+                uconn.execute(
+                    """
+                    INSERT INTO custom_contexts (
+                        id, entry_source, entry_id, sentence, target_form,
+                        blank_answers_json, inflection_tier, tense_hint,
+                        translation_zh, collocation_hint, valid_synonyms_json,
+                        synonym_notes_json, difficulty, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        c_item.id,
+                        entry_source,
+                        entry_id,
+                        c_item.sentence,
+                        c_item.target_form,
+                        json.dumps(c_item.blank_answers, ensure_ascii=False),
+                        c_item.inflection_tier,
+                        c_item.tense_hint,
+                        c_item.translation_zh,
+                        c_item.collocation_hint,
+                        json.dumps(c_item.valid_synonyms, ensure_ascii=False),
+                        json.dumps(c_item.synonym_notes, ensure_ascii=False),
+                        c_item.difficulty,
+                        now,
+                    ),
+                )
+                if book_id:
+                    uconn.execute('INSERT INTO book_contexts VALUES(?,?,?,?)', (c_item.id, book_id, entry_source, entry_id))
+                self._save_usage(uconn, c_item)
+                if connection is None:
+                    uid = uconn.execute('SELECT sense_uid FROM sense_index WHERE entry_source=? AND entry_id=?',
+                                        (entry_source,entry_id)).fetchone()
+                    if uid:
+                        self.relations.refresh(uconn,[uid[0]])
         return c_item
 
     def _validate_context_scope(self, conn, ctx, book_id, recognition, *, exclude=None):

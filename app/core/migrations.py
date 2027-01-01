@@ -9,6 +9,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA_VERSION = 7
+USER_PROJECTION_TABLES = (
+    'sense_index', 'sense_aliases', 'lemmas', 'book_entries',
+    'book_contexts', 'context_meta', 'custom_entries', 'custom_contexts',
+)
 
 
 def _version(conn: sqlite3.Connection) -> int | None:
@@ -126,7 +130,25 @@ def create_tables(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS placement_changes (
             run_id TEXT NOT NULL REFERENCES placement_runs(id) ON DELETE CASCADE,
             card_id TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(run_id,card_id));
+        CREATE TABLE IF NOT EXISTS projection_user_state (
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            dirty INTEGER NOT NULL DEFAULT 1,
+            token TEXT NOT NULL DEFAULT '');
     ''')
+    conn.execute("INSERT OR IGNORE INTO projection_user_state(id, dirty, token) VALUES (1, 1, '')")
+    for tbl in USER_PROJECTION_TABLES:
+        for op, event in (('ins', 'INSERT'), ('upd', 'UPDATE'), ('del', 'DELETE')):
+            conn.execute(f'''CREATE TRIGGER IF NOT EXISTS trg_user_proj_{op}_{tbl} AFTER {event} ON {tbl}
+                WHEN (SELECT dirty FROM projection_user_state WHERE id=1)=0
+                BEGIN
+                    UPDATE projection_user_state SET dirty=1 WHERE id=1;
+                END''')
+    conn.execute('''CREATE TRIGGER IF NOT EXISTS trg_user_proj_upd_books_mode AFTER UPDATE OF study_mode ON books
+        WHEN OLD.study_mode IS NOT NEW.study_mode
+          AND (SELECT dirty FROM projection_user_state WHERE id=1)=0
+        BEGIN
+            UPDATE projection_user_state SET dirty=1 WHERE id=1;
+        END''')
     cols = {row[1] for row in conn.execute('PRAGMA table_info(books)')}
     if 'study_mode' not in cols:
         conn.execute("ALTER TABLE books ADD COLUMN study_mode TEXT NOT NULL DEFAULT 'recall' CHECK(study_mode IN ('recall','recognition'))")

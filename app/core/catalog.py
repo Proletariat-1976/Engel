@@ -5,6 +5,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 import hashlib
 import json
+import re
 import uuid
 
 from app.core import holdouts, migrations, usages, relation_sync
@@ -434,7 +435,21 @@ def _roots_only(decoded):
     return bool(decoded and len(decoded)>3 and decoded[3] and not decoded[1] and not decoded[2])
 
 
-def _import_target(db, conn, lang, book_id, decoded, *, install=False):
+def _official_course(uid):
+    return isinstance(uid, str) and re.fullmatch(r'lr:(?:en:(?:a[12]|b[12]|c[12])|de:(?:a[12]|b1))', uid)
+
+
+def _original_book(conn, lang, source, fallback):
+    rows = conn.execute('''SELECT DISTINCT b.id FROM books b JOIN import_batches i
+        ON json_extract(i.payload,'$.book_id')=b.id WHERE b.lang=? AND b.uninstalled=0
+        AND b.study_mode='recall' AND json_extract(i.payload,'$.metadata.book_uid')=?''', (lang,source))
+    targets = [row[0] for row in rows if _course_source(conn,row[0]) == source]
+    if len(targets) > 1:
+        raise ValueError('有多本同来源词书，请手动选择要更新的原册')
+    return targets[0] if targets else fallback
+
+
+def _import_target(db, conn, lang, book_id, decoded, *, install=False, prefer_package_target=False):
     # A standalone index has no book membership. Keep the ordinary fallback
     # for the UI's return link without creating or restoring a recognition book.
     if _roots_only(decoded):
@@ -445,6 +460,8 @@ def _import_target(db, conn, lang, book_id, decoded, *, install=False):
     meta = decoded[0]
     mode = study_mode(meta.get('study_mode', 'recall'))
     if mode != 'recognition':
+        if prefer_package_target and _official_course(meta.get('book_uid')):
+            book_id = _original_book(conn, lang, meta['book_uid'], book_id)
         target = db.target_book(conn, lang, book_id)
         if db.book_mode(conn, target) != mode:
             raise ValueError('不能将默写词书导入认读册')
@@ -505,6 +522,16 @@ def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading
                                 or meta.get('book_uid') in LEGACY_COURSES or (len(decoded)>2 and decoded[2])):
         course = _uid(meta.get('book_uid'))
     installed_course = _course_source(conn, target) if course else None
+    if _official_course(course) and installed_course == course:
+        row = conn.execute('''SELECT json_extract(payload,'$.metadata.version') FROM import_batches
+            WHERE json_extract(payload,'$.book_id')=? AND json_extract(payload,'$.metadata.book_uid')=?
+            ORDER BY rowid DESC LIMIT 1''', (target,course)).fetchone()
+        if row and row[0]:
+            current, incoming = str(row[0]), str(meta.get('version',''))
+            result['installed_version'] = current
+            if all(re.fullmatch(r'[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}', v) for v in (current,incoming)):
+                if tuple(map(int,incoming.split('.'))) < tuple(map(int,current.split('.'))):
+                    raise ValueError(f'原册版本 {current} 高于导入版本 {incoming}。请使用新版词书，回退请恢复升级前的档案备份')
     result['can_revise_fields'] = bool(course and installed_course == course and meta.get('version') and conn.execute('''SELECT 1 FROM import_batches
         WHERE json_extract(payload,'$.book_id')=? AND json_extract(payload,'$.metadata.book_uid')=?
         AND json_extract(payload,'$.metadata.version')!=? LIMIT 1''', (target, course, meta['version'])).fetchone())
@@ -675,11 +702,11 @@ def _attach(db, conn):
     conn.execute('ATTACH DATABASE ? AS lex', (db.seed_db_path.resolve().as_uri() + '?mode=ro',))
 
 
-def preview(db, raw_text, default_lang, book_id=None, domain='', level='', decoded=None, *, revise_fields=False):
+def preview(db, raw_text, default_lang, book_id=None, domain='', level='', decoded=None, *, revise_fields=False, prefer_package_target=False):
     with db._connect_user() as conn:
         _attach(db, conn)
         conn.execute('BEGIN')
-        target, mode = _import_target(db, conn, default_lang, book_id, decoded)
+        target, mode = _import_target(db, conn, default_lang, book_id, decoded, prefer_package_target=prefer_package_target)
         result = _plan(db, conn, raw_text, default_lang, target, domain, level, decoded, mode=mode, revise_fields=revise_fields)[0]
         row = conn.execute('SELECT title,uninstalled FROM books WHERE id=?', (target,)).fetchone()
         result['target_book'] = dict(id=target, title=row[0] if row else decoded[0]['title'],
@@ -891,7 +918,7 @@ def _alias(conn, alias, uid):
 
 
 def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decoded=None, selections=None,
-           fingerprint='', skip_duplicates=True, skip_stage0=False, *, previous=None, revise_fields=False):
+           fingerprint='', skip_duplicates=True, skip_stage0=False, *, previous=None, revise_fields=False, prefer_package_target=False):
     selections = selections or {}
     created, words, refs = [], [], []
     skipped = linked = added = pending = updated = 0
@@ -901,7 +928,8 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
             conn.execute('BEGIN IMMEDIATE')
         _attach(db, conn)
         db.relations.attach(conn)
-        target, mode = _import_target(db, conn, default_lang, book_id, decoded)
+        clean_before = db.relations._is_clean(conn)
+        target, mode = _import_target(db, conn, default_lang, book_id, decoded, prefer_package_target=prefer_package_target)
         if previous is not None:
             if selections or fingerprint:
                 raise ValueError('本地课程升级须整册执行')
@@ -910,6 +938,8 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
                                              upgrading=previous is not None, mode=mode, revise_fields=revise_fields)
         if revise_fields and not fingerprint:
             raise ValueError('请先预览要应用的同来源修订')
+        if result.get('installed_version') and result['blocked_count']:
+            raise ValueError('原册存在未交卷的题目或义项冲突，整册更新已停止。请先交卷或核对预览中的冲突')
         if previous is not None and (result['blocked_count'] or any(e['_pick']=='new' for e in result['entries'])):
             raise ValueError('升级存在冲突或未安装义项')
         if (fingerprint or selections) and fingerprint != result['fingerprint']:
@@ -1017,6 +1047,8 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
             db.relations.refresh(conn,refs)
         if decoded and len(decoded)>3 and decoded[3] and (refs or not result['entries']):
             db.roots.import_package(decoded[3], conn=conn, accepted=accepted if result['entries'] else None)
+        if clean_before and mode != 'recognition':
+            db.relations._mark_clean(conn)
     return dict(ok=True, book_id=target, imported_count=len(created), created_ids=created, linked_count=linked, added_examples=added,
                 blocked_count=result['blocked_count'], retired_examples=retired, restored_examples=restored,
                 warnings=result['warnings'],

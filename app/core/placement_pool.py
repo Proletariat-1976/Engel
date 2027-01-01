@@ -23,8 +23,16 @@ _ORDINARY = """x.id NOT LIKE 'holdout:%' AND trim(x.target_form)!=''
     AND NOT coalesce(json_extract(n.payload,'$._retired'),0)"""
 
 
-def _rows(db, lang, book_id='', *, verify=False):
+def _rows(db, lang, book_id='', *, verify=False, book_ids=None):
     """One indexed existence check per membership; hydrate only actual prompts."""
+    selected = list(dict.fromkeys(b for b in (book_ids or ()) if b))
+    params = dict(lang=lang, book=book_id)
+    if selected:
+        placeholders = ','.join(f':bid{i}' for i in range(len(selected)))
+        book_filter = f'AND b.id IN ({placeholders})'
+        params.update({f'bid{i}': bid for i, bid in enumerate(selected)})
+    else:
+        book_filter = "AND (:book='' OR b.id=:book)"
     with db._connect_user() as conn:
         catalog._attach(db, conn)
         reservations = 'JOIN' if verify else 'LEFT JOIN'
@@ -41,7 +49,7 @@ def _rows(db, lang, book_id='', *, verify=False):
             LEFT JOIN lex.entries l ON c.entry_source='seed' AND l.id=c.entry_id AND l.lang=c.lang
             {reservations} placement_pending p ON p.card_id=c.card_id
             WHERE c.lang=:lang AND c.card_type='concept_recall' AND c.lifecycle_state!='suspended'
-              AND b.study_mode='recall' AND b.uninstalled=0 AND (:book='' OR b.id=:book)
+              AND b.study_mode='recall' AND b.uninstalled=0 {book_filter}
               AND (e.id IS NOT NULL OR l.id IS NOT NULL)
               AND (EXISTS (SELECT 1 FROM custom_contexts x
                     LEFT JOIN book_contexts bc ON bc.context_id=x.id
@@ -52,7 +60,7 @@ def _rows(db, lang, book_id='', *, verify=False):
                 OR (l.id IS NOT NULL AND EXISTS (SELECT 1 FROM lex.contexts x
                     LEFT JOIN context_meta n ON n.context_id=x.id
                     WHERE x.entry_id=l.id AND {_ORDINARY})))
-            ORDER BY b.rowid''', dict(lang=lang, book=book_id))
+            ORDER BY b.rowid''', params)
         for row in rows:
             yield row
 
@@ -105,13 +113,13 @@ def _balanced(rows):
     return result
 
 
-def pool(db, lang, mode, level='', book_id=''):
+def pool(db, lang, mode, level='', book_id='', *, book_ids=None):
     wanted = {'placement': None, 'screening': 'new', 'recheck': 'long', 'verify': 'verify'}
     if mode not in wanted:
         raise ValueError('未知的测试模式')
     now = datetime.now(timezone.utc)
     selected = {}
-    for row in _rows(db, lang, book_id, verify=mode == 'verify'):
+    for row in _rows(db, lang, book_id, verify=mode == 'verify', book_ids=book_ids):
         # Prefer the reserved membership but allow another installed recall
         # source to take over if that membership or its material disappeared.
         if row['sense_uid'] in selected and row['book_id'] != row['pending_book']:
@@ -203,7 +211,7 @@ def _example_key(x):
 def collect(db, lang, card_ids):
     """Share progress but give book-owned examples independent IDs and scope."""
     book_id = _gap_id(lang)
-    with db.study_transaction() as conn:
+    with db.study_transaction() as conn, db.relations.preserving_clean(conn):
         target = conn.execute('SELECT * FROM books WHERE id=?', (book_id,)).fetchone()
         if not target:
             titles = {row[0] for row in conn.execute('SELECT title FROM books WHERE lang=?', (lang,))}
@@ -249,8 +257,9 @@ def collect(db, lang, card_ids):
     return book_id
 
 
-def disable_options(db, lang, levels):
+def disable_options(db, lang, levels, *, book_ids=None):
     """Check the entire book, never just the subset matching its current level filter."""
+    selected = set(b for b in (book_ids or ()) if b)
     with db._connect_user() as conn:
         catalog._attach(db, conn)
         rows = conn.execute('''SELECT b.id,b.title,min(m.level) AS level FROM books b
@@ -262,4 +271,5 @@ def disable_options(db, lang, levels):
             GROUP BY b.id HAVING count(DISTINCT m.level)=1
               AND min(coalesce(upper(trim(coalesce(e.cefr_level,l.cefr_level)))=m.level,0))=1
             ORDER BY b.rowid''', (lang, _gap_id(lang)))
-        return [dict(id=r['id'], title=r['title']) for r in rows if r['level'] in levels and r['level'] != '?']
+        return [dict(id=r['id'], title=r['title']) for r in rows
+                if r['level'] in levels and r['level'] != '?' and (not selected or r['id'] in selected)]

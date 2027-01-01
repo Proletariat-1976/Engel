@@ -16,7 +16,7 @@ import httpx
 import uvicorn
 
 from app.api.server import create_app
-from app.paths import USER_DATA_DIR, ensure_runtime_dirs
+from app.paths import FRONTEND_DIR, USER_DATA_DIR, ensure_runtime_dirs
 from app.startup_trace import record_startup
 
 THEME_BG_COLORS = {
@@ -40,6 +40,16 @@ def _ensure_stdio() -> None:
 def _show_windows_error(title: str, message: str) -> None:
     try:
         ctypes.windll.user32.MessageBoxW(0, message, title, 0x10)
+    except Exception:
+        pass
+
+
+def _set_windows_app_id() -> None:
+    """Use Engel's own taskbar icon and identity instead of pythonw.exe."""
+    if sys.platform != "win32":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Engel.Public.Desktop")
     except Exception:
         pass
 
@@ -171,6 +181,7 @@ def run_desktop() -> None:
 
     mutex_handle: int | None = None
     if not args.server_only:
+        _set_windows_app_id()
         mutex_handle = _acquire_single_instance_mutex()
         if mutex_handle == -1:
             record_startup("duplicate launch ignored")
@@ -209,8 +220,10 @@ def run_desktop() -> None:
             server.should_exit = True
 
         window.events.closed += _on_closed
+        icon_path = FRONTEND_DIR / "favicon.ico"
+        icon_arg = str(icon_path) if icon_path.is_file() else None
         try:
-            webview.start(gui="edgechromium", debug=args.debug)
+            webview.start(gui="edgechromium", debug=args.debug, icon=icon_arg)
         finally:
             record_startup("WebView2 main loop returned")
             server.should_exit = True

@@ -6,6 +6,7 @@ import re
 import secrets
 from collections import OrderedDict
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from threading import Lock
 from typing import Literal
 
@@ -19,11 +20,16 @@ from app.plugins.german import noun_prompt
 from app.plugins.registry import registry
 
 
+_MISTAKE_SCOPES = ('recent_miss', 'high_lapse', 'error_tag')
+_RECENT_MISS_DAYS = 30
+
+
 class PracticeRequest(BaseModel):
     lang: str
     book_id: str = ''  # empty means the union of the current training selections
-    scope: Literal['studied', 'all', 'family'] = 'studied'
+    scope: Literal['studied', 'all', 'family', 'recent_miss', 'high_lapse', 'error_tag'] = 'studied'
     root_id: str = Field('', max_length=256)
+    error_tag: str = Field('', max_length=64)
     mode: Literal['zh', 'l2', 'bare', 'forms'] = 'l2'
     count: int = Field(10, ge=1, le=50)
 
@@ -130,10 +136,13 @@ class Question:
         self.synonym_streak = synonym_retry(grade, self.synonym_streak)
         if not reveal and grade.free_retry:
             return dict(retry=True, title=grade.feedback_title, detail=grade.feedback_detail)
+        reading = self._reading(db)
+        if self.mode == 'forms':
+            reading['form_speech'] = plugin.form_drill_speech(e)
         return dict(retry=False, verdict='revealed' if reveal else grade.verdict,
                     title='已揭晓' if reveal else grade.feedback_title,
                     detail='' if reveal else grade.feedback_detail, expected=grade.expected_answers,
-                    **self._reading(db))
+                    **reading)
 
     def _reading(self, db):
         e, ctx = self._display_entry(), self.context
@@ -160,18 +169,116 @@ class Practice:
         self._lock = Lock()
         self._random = secrets.SystemRandom()
 
+    def _mistake_entry_keys(self, lang: str, scope: str, error_tag: str = '') -> set[tuple[str, str]]:
+        keys: set[tuple[str, str]] = set()
+        with self.db._connect_user() as c:
+            if scope == 'recent_miss':
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=_RECENT_MISS_DAYS)).isoformat()
+                rows = c.execute(
+                    """SELECT DISTINCT c.entry_source, c.entry_id
+                       FROM review_logs rl JOIN cards c ON c.card_id = rl.card_id
+                       WHERE c.lang = ? AND rl.reviewed_at >= ?
+                         AND (rl.verdict IN ('miss', 'form_slip') OR rl.rating = 1)""",
+                    (lang, cutoff),
+                ).fetchall()
+                keys.update((r['entry_source'], r['entry_id']) for r in rows)
+            elif scope == 'high_lapse':
+                for r in c.execute(
+                    "SELECT DISTINCT entry_source, entry_id FROM cards WHERE lang = ? AND lapses >= 2",
+                    (lang,),
+                ):
+                    keys.add((r['entry_source'], r['entry_id']))
+                for r in c.execute(
+                    """SELECT c.entry_source, c.entry_id
+                       FROM review_logs rl JOIN cards c ON c.card_id = rl.card_id
+                       WHERE c.lang = ? AND (rl.verdict IN ('miss', 'form_slip') OR rl.rating = 1)
+                       GROUP BY c.entry_source, c.entry_id
+                       HAVING count(*) >= 2""",
+                    (lang,),
+                ):
+                    keys.add((r['entry_source'], r['entry_id']))
+            elif scope == 'error_tag' and error_tag:
+                for r in c.execute(
+                    """SELECT c.entry_source, c.entry_id, rl.error_tags_json
+                       FROM review_logs rl JOIN cards c ON c.card_id = rl.card_id
+                       WHERE c.lang = ? AND rl.error_tags_json != '[]'""",
+                    (lang,),
+                ):
+                    try:
+                        tags = json.loads(r['error_tags_json'] or '[]')
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                    if isinstance(tags, list) and error_tag in tags:
+                        keys.add((r['entry_source'], r['entry_id']))
+        return keys
+
+    def mistake_summary(self, lang: str) -> dict:
+        with self.db._connect_user() as c:
+            live_rows = c.execute(
+                """SELECT DISTINCT c.entry_source, c.entry_id
+                   FROM cards c
+                   JOIN book_entries m USING(entry_source, entry_id)
+                   JOIN books b ON b.id = m.book_id
+                   WHERE c.lang = ? AND c.card_type = 'concept_recall'
+                     AND c.lifecycle_state != 'suspended'
+                     AND b.lang = c.lang AND b.study_mode = 'recall' AND b.uninstalled = 0""",
+                (lang,),
+            ).fetchall()
+            live_keys = {(r['entry_source'], r['entry_id']) for r in live_rows}
+            tag_hits: dict[str, set[tuple[str, str]]] = {}
+            for r in c.execute(
+                """SELECT c.entry_source, c.entry_id, rl.error_tags_json
+                   FROM review_logs rl JOIN cards c ON c.card_id = rl.card_id
+                   WHERE c.lang = ? AND rl.error_tags_json != '[]'""",
+                (lang,),
+            ):
+                key = (r['entry_source'], r['entry_id'])
+                if key not in live_keys:
+                    continue
+                try:
+                    tags = json.loads(r['error_tags_json'] or '[]')
+                except (json.JSONDecodeError, TypeError):
+                    continue
+                if not isinstance(tags, list):
+                    continue
+                for tag in tags:
+                    if isinstance(tag, str) and tag.strip():
+                        tag_hits.setdefault(tag.strip(), set()).add(key)
+
+        recent_miss_count = len(self._mistake_entry_keys(lang, 'recent_miss') & live_keys)
+        high_lapse_count = len(self._mistake_entry_keys(lang, 'high_lapse') & live_keys)
+        error_tags = [
+            {'tag': tag, 'count': len(keys)}
+            for tag, keys in sorted(tag_hits.items(), key=lambda item: (-len(item[1]), item[0]))
+        ]
+        return {
+            'recent_miss_count': recent_miss_count,
+            'high_lapse_count': high_lapse_count,
+            'error_tags': error_tags,
+        }
+
     def _candidates(self, req):
         books = {b['id']: b for b in self.db.book_catalog(req.lang)['books']
                  if b['study_mode']=='recall' and (b['id'] == req.book_id if req.book_id else b['enabled'])}
         if req.book_id and not books:
             raise ValueError('词书不存在或语种不匹配，请重新选择。')
+        mistake_keys = None
+        if req.scope in _MISTAKE_SCOPES:
+            mistake_keys = self._mistake_entry_keys(req.lang, req.scope, req.error_tag.strip())
+            if not mistake_keys:
+                return
         offset = 0
         while books:
             rows, total = self.db.library_page(lang=req.lang, book_id=req.book_id,
                 study_only=not req.book_id, include_suspended=False, offset=offset, limit=256)
             for row in rows:
                 card = next((c for c in row['cards'] if c['card_type']=='concept_recall'), None)
-                if not card or (req.scope == 'studied' and not card['reps']):
+                if not card:
+                    continue
+                if mistake_keys is not None:
+                    if (row['entry']['entry_source'], row['entry']['id']) not in mistake_keys:
+                        continue
+                elif req.scope == 'studied' and not card['reps']:
                     continue
                 allowed = {bid for bid in row['book_ids'] if bid in books and
                            (not books[bid]['level'] or books[bid]['level']==row['book_levels'][bid])}
@@ -283,12 +390,19 @@ class Practice:
             return questions,len(eligible),len(entries)-len(eligible)
 
     def start(self, req):
+        tag = req.error_tag.strip()
+        if req.scope == 'error_tag' and not tag:
+            raise ValueError('请选择一个错因标签。')
+        if req.scope != 'error_tag' and tag:
+            raise ValueError('请先选择按错因标签范围。')
         if req.scope == 'family':
             if not req.root_id or req.book_id or req.mode == 'forms':
                 raise ValueError('请单独选择一个词族，使用语境、撤例句或桥接回忆。')
             sampled = self._sample_general(req)
         elif req.root_id:
             raise ValueError('请选择词族练习范围。')
+        elif req.scope in _MISTAKE_SCOPES:
+            sampled = self._sample_general(req)
         else:
             sampled = self._sample_course(req)
         questions,available,skipped = sampled if sampled is not None else self._sample_general(req)

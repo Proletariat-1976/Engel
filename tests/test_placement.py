@@ -303,3 +303,99 @@ def test_screen_resume_in_restored_profile(client,tmp_path):
     resumed = other.command(PlacementRequest(lang='en',action='resume',run_id=run['id']))
     assert resumed['count']==1 and resumed['question']==run['question']
     assert client.get('/api/placement?lang=en').json()['active'] is None
+
+
+def test_delete_placement_history_runs(client):
+    db = client.app.state.db
+    card1 = word(client, 'bank')
+    card2 = word(client, 'river')
+    card3 = word(client, 'garden')
+
+    # 1. Completed placement run
+    done_run = finish(client, command(client, 'start', mode='placement', limit=30))
+    done_run = command(client, 'finish', done_run)
+    assert done_run['status'] == 'done'
+
+    # 2. Paused incomplete screening run (with 1 confirmed item -> creates placement_pending)
+    screen_run = command(client, 'start', mode='screening', limit=2)
+    with db._connect_user() as conn:
+        q = json.loads(conn.execute('SELECT payload FROM placement_runs WHERE id=?', (screen_run['id'],)).fetchone()[0])['question']
+    picked = db.get_entry('custom', db.get_card(q['card_id']).entry_id).headword
+    screen_run = finish(client, screen_run, picked)
+    screen_run = command(client, 'pause', screen_run)
+    with db._connect_user() as conn:
+        pending_before = conn.execute('SELECT card_id, due_at, payload FROM placement_pending ORDER BY card_id').fetchall()
+        assert len(pending_before) == 1
+        assert conn.execute('SELECT count(*) FROM placement_changes WHERE run_id=?', (screen_run['id'],)).fetchone()[0] == 1
+        cards_before = {c.card_id: c.model_dump() for c in db.list_cards(langs=['en'])}
+
+    overview = client.get('/api/placement?lang=en').raise_for_status().json()
+    ids = {r['id']: r for r in overview['history']}
+    assert done_run['id'] in ids and screen_run['id'] in ids
+    assert ids[screen_run['id']]['changes'] == 1 and ids[screen_run['id']]['undone'] == 0
+
+    # Delete invalid / cross-language run IDs fails with 400
+    assert client.post('/api/placement', json={'lang': 'en', 'action': 'delete', 'run_id': 'missing'}).status_code == 400
+    assert client.post('/api/placement', json={'lang': 'de', 'action': 'delete', 'run_id': done_run['id']}).status_code == 400
+
+    # Delete both runs
+    assert command(client, 'delete', run_id=done_run['id']) == {'deleted': True, 'id': done_run['id']}
+    assert command(client, 'delete', run_id=screen_run['id']) == {'deleted': True, 'id': screen_run['id']}
+
+    overview_after = client.get('/api/placement?lang=en').raise_for_status().json()
+    assert overview_after['history'] == []
+    assert overview_after['active'] is None
+
+    with db._connect_user() as conn:
+        assert conn.execute('SELECT count(*) FROM placement_runs').fetchone()[0] == 0
+        assert conn.execute('SELECT count(*) FROM placement_items').fetchone()[0] == 0
+        assert conn.execute('SELECT count(*) FROM placement_changes').fetchone()[0] == 0
+        pending_after = conn.execute('SELECT card_id, due_at, payload FROM placement_pending ORDER BY card_id').fetchall()
+        assert pending_after == pending_before
+        cards_after = {c.card_id: c.model_dump() for c in db.list_cards(langs=['en'])}
+        assert cards_after == cards_before
+    # Ensure card variables are referenced cleanly
+    assert {card1.card_id, card2.card_id, card3.card_id} == set(cards_before)
+
+
+def test_placement_custom_book_ids_flow(client):
+    db = client.app.state.db
+    a = db.save_book('en', 'Scope A')
+    b = db.save_book('en', 'Scope B')
+    c = db.save_book('en', 'Scope C')
+    expected_ab = set()
+    all_cards = []
+    for i in range(9):
+        hw_a = f'alpha{i}'
+        hw_b = f'beta{i}'
+        expected_ab.add(hw_a)
+        expected_ab.add(hw_b)
+        all_cards.append(word(client, hw_a, 'A1', book=a))
+        all_cards.append(word(client, hw_b, 'A1', book=b))
+    for i in range(2):
+        all_cards.append(word(client, f'gamma{i}', 'A1', book=c))
+    before_cards = {x.card_id: x.model_dump() for x in db.list_cards(langs=['en'])}
+
+    # Reject invalid / cross-mode book_ids
+    assert client.post('/api/placement', json={'lang': 'en', 'action': 'start', 'mode': 'placement', 'book_ids': ['missing']}).status_code == 400
+    assert client.post('/api/placement', json={'lang': 'en', 'action': 'start', 'mode': 'screening', 'book_ids': [a]}).status_code == 400
+
+    # Run a placement session scoped strictly to [a, b]
+    run = command(client, 'start', mode='placement', limit=30, book_ids=[a, b])
+    assert set(run['book_ids']) == {a, b}
+    seen_answers = set()
+    while run['status'] == 'active' and run['question']:
+        with db._connect_user() as conn:
+            q_payload = json.loads(conn.execute('SELECT payload FROM placement_runs WHERE id=?', (run['id'],)).fetchone()[0])['question']
+        hw = db.get_entry('custom', db.get_card(q_payload['card_id']).entry_id).headword
+        seen_answers.add(hw)
+        run = finish(client, run, hw)
+
+    assert run['status'] == 'done'
+    assert seen_answers == expected_ab
+    assert all(not hw.startswith('gamma') for hw in seen_answers)
+    assert run['report'][0]['band'] == '高熟练级'
+    assert {item['id'] for item in run['disable_books']} == {a, b}
+    after_cards = {x.card_id: x.model_dump() for x in db.list_cards(langs=['en'])}
+    assert after_cards == before_cards
+    assert {x.card_id for x in all_cards} == set(after_cards)

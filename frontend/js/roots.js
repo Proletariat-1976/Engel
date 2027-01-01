@@ -27,12 +27,37 @@ const branch = r => r.branch==='greek' ? '古希腊' : '拉丁';
 const link = (id,label) => `<button type="button" class="root-link" data-root-id="${esc(id)}">${esc(label)}</button>`;
 const word = m => `<button type="button" class="root-learned" data-related="${esc(m.sense_uid)}">${esc(m.headword)}</button>`;
 const label = r => r.core_meaning ? `${r.display_lemma}（${r.core_meaning}）` : r.display_lemma;
+const shortPos = {noun:'n.',verb:'v.',adjective:'adj.',adverb:'adv.',preposition:'prep.',conjunction:'conj.',pronoun:'pron.'};
+function senseLabel(c) {
+  const pos = (c.pos || '').split('/').map(p=>Object.hasOwn(shortPos,p) ? shortPos[p] : p).join('/');
+  return [c.cefr_level==='?' ? '' : c.cefr_level, pos].filter(Boolean).join(' ');
+}
+
 export function cognateLinks(data) {
-  return (data?.cognates || []).map(c=>{
-    const name = `${esc(({en:'英',de:'德'})[c.lang] || c.lang)} ${esc(c.word)}`;
-    const target = c.sense_uid ? `<button class="root-link" data-related="${esc(c.sense_uid)}" data-lang="${esc(c.lang)}">${name}</button>` : name;
-    return target + (c.note_zh ? `　${esc(c.note_zh)}` : '');
-  }).join('　·　');
+  const groups = new Map();
+  for (const c of data?.cognates || []) {
+    const key = JSON.stringify([c.lang,c.word]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(c);
+  }
+  return [...groups.values()].map(rows=>{
+    const {lang,word} = rows[0];
+    const name = `${lang==='en' ? '英' : lang==='de' ? '德' : lang} ${word}`;
+    const targets = [...new Map(rows.filter(c=>c.sense_uid).map(c=>[c.sense_uid,c])).values()]
+      .sort((a,b)=>senseLabel(a).localeCompare(senseLabel(b),'en') || a.sense_uid.localeCompare(b.sense_uid));
+    const labels = targets.map(senseLabel);
+    const buttons = targets.map((c,i)=>{
+      let text = labels[i];
+      if (!text || labels.indexOf(text)!==labels.lastIndexOf(text)) text = `${text || '义项'} ${i+1}`;
+      const label = rows.length===1 ? name : `${name} ${text}`;
+      return `<button type="button" class="root-link" data-related="${esc(c.sense_uid)}" data-lang="${esc(lang)}" aria-label="查看词卡：${esc(label)}">${esc(rows.length===1 ? name : text)}</button>`;
+    });
+    const heading = rows.length===1 && buttons.length ? buttons[0] : `<b>${esc(name)}</b>${buttons.length ? `　${buttons.join('　')}` : ''}`;
+    // Old book slices can contain editorial diagnostics or incompatible per-sense notes.
+    const notes = new Set(rows.map(c=>c.note_zh).filter(n=>n && !/根键|路径标|词根抽取|词典互列|互列为对应同源词|互列同源词|词典均互注/.test(n)));
+    const note = notes.size===1 ? [...notes][0] : '';
+    return `<span class="cognate-group">${heading}${note ? `　${esc(note)}` : ''}</span>`;
+  }).join('');
 }
 
 export function rootLinks(data, expand, usages=[]) {

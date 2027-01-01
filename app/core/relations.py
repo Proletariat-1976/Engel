@@ -123,14 +123,36 @@ def _candidates(groups, ref, answer, target, lang, bare, ascii_ok):
     return pairs
 
 
+def english_slot(member, sentence, target):
+    """Bind an editorial decision to one reading and prompt without exporting holdout text."""
+    return context_fingerprint(sentence, target, member['member_ref'].get('usage_id', ''),
+                               sense_uid=member.get('anchor', ''))
+
+
+def _applicable(pair, sentence, target):
+    rules = pair.edge.get('condition_rules', {})
+    if not sentence:
+        return pair.target.get('anchor') not in rules.get('skip_bare_for', ())
+    return 'skip_slots' not in rules or english_slot(pair.target, sentence, target) not in rules['skip_slots']
+
+
 def _form_check(lang, sentence, candidate, target, pair, ipa='', candidate_morph=None,
                 target_morph=None, pos='', ascii_ok=False, answer_slots=None):
     group = pair.group if pair else {}
     member = pair.candidate if pair else {}
+    checked_slot = False
     rules = group.get('condition_rules') or group.get('condition','')
     if pair and pair.edge.get('condition_rules'):
         rules = {**rules_for(rules), **pair.edge['condition_rules']}
     if isinstance(rules,dict):
+        if lang == 'en' and pair and 'only_slots' in rules:
+            key = english_slot(pair.target, sentence, target)
+            if key not in rules['only_slots']:
+                return Derivation('miss','本句不满足用法对的语境限制')
+            forms = rules.get('slot_forms', {}).get(key)
+            if forms and answer_key(candidate) not in forms:
+                return Derivation('miss','候选词形与本题语境不符')
+            checked_slot = True
         if (('only_sentences' in rules and sentence not in rules['only_sentences']) or
                 sentence in rules.get('excluded_sentences', ())):
             return Derivation('miss','本句不满足用法对的语境限制')
@@ -138,7 +160,7 @@ def _form_check(lang, sentence, candidate, target, pair, ipa='', candidate_morph
         if pair:
             pos = _pos(member) or _pos(pair.target) or pos
         return check_english_replacement(sentence,candidate,target,ipa=member.get('ipa') or ipa,
-            condition=rules,part_of_speech=pos,
+            condition=rules,part_of_speech=pos,checked_slot=checked_slot,
             candidate_lemma=_word(member) if pair else '',target_lemma=_word(pair.target) if pair else '',
             candidate_morph=member.get('morphology') or candidate_morph,historical=not pair,
             target_morph=(pair.target.get('morphology') if pair else None) or target_morph)
@@ -158,6 +180,8 @@ def project(group, current, other, sentence, target, *, relation_pair=None):
     lang = group['lang']
     word = _word(other)
     pair = relation_pair or next(_pairs(group,current,other,target),None)
+    if lang == 'en' and pair and not _applicable(pair,sentence,target):
+        return word,Derivation('unknown','此辨析不适用于本题')
     if not pair and group.get('explicit_only'):
         return word,Derivation('unknown','此子组未登记该用法对')
     pair = pair or _Pair(group,current,other,{})
@@ -199,32 +223,24 @@ def derive(store: RelationStore, *, member_ref: dict[str, Any], sentence: str | 
     bare = not sentence
     approved = history == 'confirmed_allow' or legacy_allowed
     pairs = _candidates(store.groups_for(member_ref,lang),member_ref,answer,target,lang,bare,ascii_ok)
+    if lang == 'en':
+        # Suppressing an irrelevant competing sense never grants credit on its
+        # own: an actual positive edge or an approved alternative is still required.
+        pairs = [p for p in pairs if _applicable(p,sentence,target)]
     # A sentence selects the applicable near subgroup, not an exemption
     # from an independent confusable or directional restriction.
     conflict = next((p for p in pairs if p.kind=='confusable'),None)
     if conflict:
         return conflict.result('miss','所填词与目标义项容易混淆，不能互换。',pin)
-    # The target is fixed. Only an explicit, unrestricted equivalence to the
-    # very same candidate usage overrides a broader near group's bare veto.
-    def restricted(pair):
-        return any(x.get('context_required') or x.get('allow_bare') is False
-                   for x in (pair.group, pair.edge))
-
-    bare_equiv = {member_key(p.candidate['member_ref']) for p in pairs
-                  if bare and p.kind == 'equiv' and not restricted(p)
-                  and any(x.get('allow_bare') is True for x in (p.group, p.edge))}
+    # The target is fixed. In bare mode no sentence context is shown, so near
+    # and equiv expressions grant a free retry with contrast notes instead of
+    # penalizing the learner; confusable and narrower_of remain strict misses.
     for pair in pairs:
         if pair.kind == 'narrower_of':
             if pair.target_is_narrow:
                 return pair.result('miss','所填词范围过宽，缺少目标义项的限定。',pin)
             if bare or not approved:
                 return pair.result('miss','所填词范围更窄，增加了题目未指定的限定。',pin)
-    if bare:
-        for pair in pairs:
-            if pair.kind == 'near' and member_key(pair.candidate['member_ref']) in bare_equiv:
-                continue
-            if restricted(pair):
-                return pair.result('miss','这两个词只在特定语境下可以互换。',pin)
     if legacy_confusable and not approved:
         return Derivation('miss','此用法标记为易混词。','confusable',pin)
     if subgroup_id and not bare:
@@ -253,7 +269,13 @@ def derive(store: RelationStore, *, member_ref: dict[str, Any], sentence: str | 
                     if failure is None or failure.relation != 'form_conflict':
                         failure = Derivation('miss',check.reason,'form_conflict',pin)
                 elif check.verdict == 'unknown':
-                    if approved and not (pair.group.get('condition_rules') or pair.edge.get('condition_rules')):
+                    # A historical paraphrase may have an undecidable frame
+                    # (e.g. go on with). An editorial slot match has already
+                    # been checked above; it must never override a form miss.
+                    edge_rules = pair.edge.get('condition_rules', {})
+                    if approved and not pair.group.get('condition_rules') and (
+                            not edge_rules or (lang == 'en' and 'only_slots' in edge_rules
+                                               and edge_rules.keys() <= {'only_slots', 'slot_forms', 'skip_bare_for'})):
                         passing.append(pair)
                     elif failure is None:
                         failure = Derivation('miss' if approved else 'unknown',check.reason,'condition',pin)
@@ -261,7 +283,6 @@ def derive(store: RelationStore, *, member_ref: dict[str, Any], sentence: str | 
                 return failure
             pairs = passing
     if pairs:
-        chosen = next((p for p in pairs if p.kind=='equiv' and
-                       (not bare_equiv or member_key(p.candidate['member_ref']) in bare_equiv)), pairs[0])
+        chosen = next((p for p in pairs if p.kind == 'equiv'), pairs[0])
         return chosen.result('valid_synonym','同组表达成立',pin)
     return Derivation('valid_synonym','已核准的替代表达','confirmed_allow',pin)

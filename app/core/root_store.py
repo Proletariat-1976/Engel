@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, StringConstraints, Validation
 from app.core.scheduler import MASTERY_DAYS, parse_utc
 
 BUILTIN = 'engel:roots:phase1-samples'  # Stable across editions, including the full index.
-BUILTIN_VERSION = '5'
+BUILTIN_VERSION = '7'
 TABLES = ('root_packages', 'roots', 'entry_roots', 'root_false_friends', 'cognates')
 Key = Annotated[str, StringConstraints(min_length=1, max_length=256, pattern=r'^\S(?:[^\r\n\x00]*\S)?$')]
 
@@ -225,6 +225,7 @@ class RootStore:
             _attach(self.db, c)
             rows = c.execute('''SELECT j.value AS requested,s.sense_uid,coalesce(e.headword,l.headword) AS headword,
                     coalesce(e.gloss_zh,l.gloss_zh) AS gloss_zh,coalesce(e.pos,l.pos) AS pos,
+                    coalesce(e.cefr_level,l.cefr_level,'') AS cefr_level,
                     c.lifecycle_state,c.reps,c.due_at,json_extract(c.fsrs_state_json,'$.last_review') AS last_review,
                     CASE WHEN ? THEN json_extract(s.payload,'$.extra_fields.usages') END AS usages
                 FROM json_each(?) j LEFT JOIN sense_aliases a ON a.alias=j.value
@@ -248,7 +249,7 @@ class RootStore:
                 old = result.get(r['requested'])
                 if not old or old['status'] == 'unseen' or state == 'mastered':
                     result[r['requested']] = dict(sense_uid=r['sense_uid'], headword=r['headword'],
-                        gloss_zh=r['gloss_zh'], pos=r['pos'], status=state)
+                        gloss_zh=r['gloss_zh'], pos=r['pos'], cefr_level=r['cefr_level'], status=state)
                     if r['usages']:
                         result[r['requested']]['usages'] = json.loads(r['usages'])
         return result
@@ -300,6 +301,26 @@ class RootStore:
         return [dict(r) for r in c.execute('''SELECT DISTINCT root_id,target_sense_uid,target_root_id,note_zh
             FROM root_false_friends JOIN root_packages USING(package_uid) WHERE lang=?''', (lang,))]
 
+    @staticmethod
+    def _pairs(c, lang, senses=None):
+        # An older book and the builtin may describe the same pair differently.
+        # Prefer the builtin as for root edges. Notes are not part of the identity.
+        sql = '''SELECT sense_uid_a,lang_a,word_a,sense_uid_b,lang_b,word_b,note_zh
+                 FROM cognates v JOIN root_packages USING(package_uid) WHERE '''
+        if senses is None:
+            sql += '(lang_a=? OR lang_b=?)'
+            args = (lang, lang)
+        else:
+            sql += '''(lang_a=? AND sense_uid_a IN (SELECT value FROM json_each(?)))
+                   OR (lang_b=? AND sense_uid_b IN (SELECT value FROM json_each(?)))'''
+            args = (lang, json.dumps(list(senses))) * 2
+        seen = set()
+        for row in c.execute(sql + ' ORDER BY package_uid=? DESC, v.rowid DESC', (*args, BUILTIN)):
+            key = tuple(sorted(((row['lang_a'], row['sense_uid_a']), (row['lang_b'], row['sense_uid_b']))))
+            if key not in seen:
+                seen.add(key)
+                yield dict(row)
+
     def for_entry(self, sense_uid, lang, usage_id=''):
         senses = {sense_uid}
         if self.db:
@@ -317,10 +338,7 @@ class RootStore:
             primary = [k for k, n in roots.items() if n['display_tier'] == 'primary' and n['status'] == 'active']
             others = {e['sense_uid'] for e in self._edges(c, lang, ids=primary)
                       if e['display_tier'] == 'primary'} - senses if primary else set()
-            pairs = c.execute('''SELECT DISTINCT sense_uid_a,lang_a,word_a,sense_uid_b,lang_b,word_b,note_zh
-                FROM cognates WHERE (lang_a=? AND sense_uid_a IN (SELECT value FROM json_each(?)))
-                OR (lang_b=? AND sense_uid_b IN (SELECT value FROM json_each(?)))''',
-                (lang, json.dumps(list(senses))) * 2).fetchall()
+            pairs = list(self._pairs(c, lang, senses))
         learned = {}
         if others:
             members = self._members(lang, others | senses)
@@ -328,13 +346,18 @@ class RootStore:
             for item in sorted(members.values(), key=lambda m: (m['status'] != 'mastered', m['headword'])):
                 if item['status'] != 'unseen' and item['headword'] != current and item['sense_uid'] not in senses:
                     learned.setdefault(item['headword'], item)
-        cognates = []
+        targets = defaultdict(dict)
         for row in pairs:
             side = 'b' if row['lang_a'] == lang else 'a'
             uid, target = row['sense_uid_'+side], row['lang_'+side]
-            local = self._members(target, [uid]).get(uid) if self.db else None
-            cognates.append(dict(lang=target, word=row['word_'+side], note_zh=row['note_zh'],
-                                  sense_uid=local['sense_uid'] if local else None))
+            targets[target].setdefault(uid, (row['word_'+side], row['note_zh']))
+        cognates = []
+        for target, links in targets.items():
+            installed = self._members(target, links) if self.db else {}
+            for uid, (word, note) in links.items():
+                local = installed.get(uid, {})
+                cognates.append(dict(lang=target, word=word, note_zh=note, sense_uid=local.get('sense_uid'),
+                                      pos=local.get('pos', ''), cefr_level=local.get('cefr_level', '')))
         return dict(roots=list(roots.values()), false_friends=friends,
                     learned_members=list(learned.values())[:5], cognates=cognates)
 
@@ -408,9 +431,7 @@ class RootStore:
             ids = {e['root_id'] for e in edges}
             friends = [f for f in self._friends(c, lang) if senses is None or f['target_sense_uid'] in senses
                        or (not f['target_sense_uid'] and f['root_id'] in ids)]
-            pairs = [dict(r) for r in c.execute('''SELECT DISTINCT sense_uid_a,lang_a,word_a,sense_uid_b,lang_b,word_b,note_zh
-                     FROM cognates WHERE lang_a=? OR lang_b=?''', (lang,lang))
-                     if senses is None or (r['sense_uid_a'] if r['lang_a']==lang else r['sense_uid_b']) in senses]
+            pairs = list(self._pairs(c, lang, senses))
             if senses is not None and not (edges or friends or pairs):
                 return None
             ids.update(v for f in friends for v in (f['root_id'],f['target_root_id']) if v)

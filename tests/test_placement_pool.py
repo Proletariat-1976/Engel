@@ -163,3 +163,25 @@ def test_seed_and_ungraded_personal_cards(tiny_seeds):
         assert pp.pick(db, card, 'seed_de')[1].sentence != '___'
         assert other.card_id not in {r['card_id'] for r in pp.pool(db, 'en', 'placement')}
         assert pp.pool(db, 'en', 'screening', book_id='personal_en')[0]['card_id'] == other.card_id
+
+
+def test_placement_multi_book_filter_dedup_and_disable_scope(db):
+    a = db.save_book('en', 'Book A')
+    b = db.save_book('en', 'Book B')
+    c = db.save_book('en', 'Book C')
+    _, c1 = word(db, a, 'one', 'A1')
+    e2, c2 = word(db, a, 'two', 'A1')
+    db.set_membership(b, 'custom', e2.id, True)
+    db.add_extra_context('custom', e2.id, dict(sentence='Count to ___.', target_form='two'), book_id=b)
+    _, c3 = word(db, b, 'three', 'A1')
+    _, c4 = word(db, c, 'four', 'A1')
+
+    with db.study_transaction():
+        items = pp.pool(db, 'en', 'placement', book_ids=[a, b])
+        assert len(items) == 3
+        assert {r['card_id'] for r in items} == {c1.card_id, c2.card_id, c3.card_id}
+        assert c4.card_id not in {r['card_id'] for r in items}
+        dis_ab = pp.disable_options(db, 'en', ['A1'], book_ids=[a, b])
+        assert {r['id'] for r in dis_ab} == {a, b}
+        dis_all = pp.disable_options(db, 'en', ['A1'])
+        assert {r['id'] for r in dis_all} == {a, b, c}

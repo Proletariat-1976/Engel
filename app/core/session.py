@@ -32,7 +32,7 @@ from app.core.scheduler import (
 )
 from app.plugins.registry import registry
 
-SHORT_STEP_LEARN_AHEAD_SECONDS = 600  # 10 min Anki-style learn-ahead for 5-min relearning cards
+SHORT_STEP_LEARN_AHEAD = timedelta(minutes=10)
 
 
 @dataclass
@@ -197,16 +197,19 @@ class SessionManager(Training):
         self._prune_retest_queue()
         retests = self._queued_retest_ids(lang)
         total, reviewed, answered = self.db.daily_answers(lang, local_day_start_utc_iso())
-        counts = self.db.queue_counts(lang, today, now, retests, answered)
+        # Count today's short steps even before they are due: the session tail
+        # can already serve them. Delayed hint retests are counted separately.
+        counts = self.db.queue_counts(lang, today, now, retests, answered,
+                                      learn_ahead_cutoff=now + SHORT_STEP_LEARN_AHEAD)
         introduced = self._sync_daily_counter(lang)
         new = min(counts['new_total'], max(0, settings.daily_new_limit - introduced))
 
         # A skeleton-assisted answer is committed only on the delayed retest.
         reserved = sum(1 for cid in retests - answered if (card := self.db.get_card(cid))
-                       and card.card_type == 'concept_recall' and card.lifecycle_state == 'active')
+                       and card.lifecycle_state == 'active')
         mode = settings.daily_review_mode
         remaining = None if mode == 'due' else max(0, settings.daily_review_limit - reviewed - reserved)
-        due = counts['due_words']
+        due = counts['due_words'] + counts['due_forms']
         deferred = 0 if remaining is None else max(0, due - remaining)
         early = min(counts['future_words'], max(0, remaining - due)) if mode == 'target' else 0
         summary = dict(lang=lang, **counts, pending_cooldown=0, in_session_retests=len(retests),
@@ -215,8 +218,8 @@ class SessionManager(Training):
                        daily_review_mode=mode, daily_review_limit=settings.daily_review_limit,
                        review_remaining=remaining, reserved_reviews=reserved,
                        deferred_reviews=deferred, early_reviews=early,
-                       actionable_now=counts['due_reviews'] - deferred + early + counts['ready_stage0']
-                       + len(retests) + new)
+                       actionable_now=due - deferred + early + counts['ready_stage0']
+                       + counts['pending_corrections'] + len(retests) + new)
         return summary, answered, retests
 
     # ------------------------------------------------------------------
@@ -435,10 +438,10 @@ class SessionManager(Training):
                     continue
                 card = self.db.get_card(row[0])
                 early = False
-                if (card.lifecycle_state == 'active' and card.card_type == 'concept_recall'
+                if (card.lifecycle_state == 'active'
                         and card.card_id not in answered and card.card_id not in retest_ids):
                     early = bool(card.due_at and parse_utc(card.due_at) > now)
-                    if at_limit or (early and not summary['early_reviews']):
+                    if at_limit or (early and (card.card_type != 'concept_recall' or not summary['early_reviews'])):
                         continue  # Keep this turn until its due date or a change of plan.
                 if self.db.in_scope(row[0]) and self._is_card_playable(card):
                     retry = row[0] in retest_ids
@@ -453,7 +456,7 @@ class SessionManager(Training):
 
             # 2. Due active review cards (excluding cards waiting in L2 retest queue)
             for card in self.db.candidates(target_lang, 'active', today, retest_ids, cutoff=now,
-                                           followups_only=answered if at_limit else None, scheduled_only=True):
+                                           card_ids=answered if at_limit else None, scheduled_only=True):
                 if not self._is_card_playable(card):
                     continue
                 cue = self._build_cue_for_card(card, settings, hint_level=0,
@@ -567,9 +570,9 @@ class SessionManager(Training):
                     }
 
             # 6. Learn-ahead for short-step (<= 10 min) Learning/Relearning cards at session tail
-            learn_ahead_cutoff = now + timedelta(seconds=SHORT_STEP_LEARN_AHEAD_SECONDS)
+            learn_ahead_cutoff = now + SHORT_STEP_LEARN_AHEAD
             for card in self.db.candidates(target_lang, 'active', today, retest_ids, cutoff=learn_ahead_cutoff,
-                                           followups_only=answered if settings.daily_review_mode != 'due' else None):
+                                           card_ids=answered if settings.daily_review_mode != 'due' else None):
                 if not self._is_card_playable(card):
                     continue
                 cue = self._build_cue_for_card(card, settings, hint_level=0)
@@ -610,6 +613,9 @@ class SessionManager(Training):
         if entry is None:
             return
         yield lang, entry.headword, 'word'
+        if cue['mode'] == 'form_drill':
+            yield lang, registry.get(lang).form_drill_speech(entry), 'sentence'
+            return
         cid = cue['context_id']
         if not current:
             # An interrupted turn resumes its original context, not the random draw.
@@ -677,7 +683,7 @@ class SessionManager(Training):
                 # The real current item already has a persisted 'shown' event.
                 if step and not cue.get('resumed'):
                     window.shown.append(cid)
-                if (summary['review_remaining'] and cue['card_type'] == 'concept_recall'
+                if (summary['review_remaining']
                         and cue['lifecycle_state'] == 'active' and cid not in answered | window.retests):
                     summary['review_remaining'] -= 1
                     if item.get('early_review'):
@@ -863,7 +869,7 @@ class SessionManager(Training):
             child_aux = entry.morphology.get('perfekt_aux')
             if child_aux and child_aux != root.morphology.get('perfekt_aux'):
                 return None
-            if urgent or (entry.entry_type == 'word_sense' and plugin.is_strong_verb(entry) and child_aux):
+            if urgent or (entry.entry_type == 'word_sense' and plugin.has_irregular_forms(entry) and child_aux):
                 return root
             return None
 
@@ -1055,6 +1061,8 @@ class SessionManager(Training):
                 }
 
             reveal_info = self._build_reveal_info(entry, context)
+            if card.card_type == 'form_drill':
+                reveal_info['form_speech'] = plugin.form_drill_speech(entry)
             aids = set()
             if used_audio:
                 aids.add('audio')

@@ -24,6 +24,9 @@ TOP = 'Engel'
 # No recursive project copy. Extend these lists when adding runtime files.
 PROJECT = '''
 app/__init__.py app/main.py app/paths.py app/startup_trace.py
+app/core/learning_audit.py app/core/maintenance.py
+frontend/favicon.ico frontend/favicon.png docs/升级指南.md
+frontend/js/study.js frontend/js/capture.js frontend/js/settings.js frontend/js/shared.js frontend/js/audit.js
 app/core/root_store.py app/core/lookup.py app/core/offline_translation.py
 frontend/js/lookup.js frontend/js/roots.js tools/install_translation.py
 docs/词根索引制备方案.md docs/离线翻译安装指南.md docs/语音安装指南.md

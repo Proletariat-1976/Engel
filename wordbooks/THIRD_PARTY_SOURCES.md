@@ -8,10 +8,10 @@
 
 | 词书 | 选词、分级与编排依据 | 其他来源 |
 |---|---|---|
-| English A1、B2 · 2.6.2 | CEFR-J 1.5 | 英语共用资料 |
-| English A2、B1 · 2.6.2 | CEFR-J 1.5 | 英语共用资料、Open English Wordnet 2025 |
-| English C1、C2 · 2.6.1 | Octanove 1.0、编辑增选及义项调整 | 英语共用资料 |
-| German A1、A2、B1 · 2.6.1 | 编辑分级、FrequencyWords 词频参考 | 德语资料 |
+| English A1、B2 · 2.6.4 | CEFR-J 1.5 | 英语共用资料 |
+| English A2、B1 · 2.6.4 | CEFR-J 1.5 | 英语共用资料、Open English Wordnet 2025 |
+| English C1、C2 · 2.6.4 | Octanove 1.0、编辑增选及义项调整 | 英语共用资料 |
+| Deutsch A1、A2、B1 · 2.6.4 | 编辑分级、FrequencyWords 词频参考 | 德语资料 |
 
 ## 英语六册
 

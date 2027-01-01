@@ -1,5 +1,7 @@
 # Engel 运行说明
 
+**从 1.0.0 或 1.1.0 升级**：先读[升级指南](docs/升级指南.md)。备份旧档案，将新版放到新目录，恢复并切换档案后再更新词书。
+
 ## 源码运行
 
 以下命令在 Windows 10/11 x64 的 PowerShell 中执行，工作目录是完整源码根目录。使用可写的本地文件夹，避免在压缩包内、系统保护目录或其他安装的旧目录上直接运行。桌面窗口使用 [WebView2 Evergreen Runtime](https://developer.microsoft.com/microsoft-edge/webview2/) 和 .NET Framework（建议 4.8）；缺少系统运行库时参照 [便携版环境说明](packaging/PORTABLE.txt)。

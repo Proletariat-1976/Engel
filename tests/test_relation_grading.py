@@ -31,6 +31,82 @@ def decide(store, target, candidate, sentence='I see the ___.', **kw):
                   sentence=sentence, lang='en', **kw)
 
 
+def test_english_exception_is_scoped_to_prompt_direction_and_form(store):
+    from app.core.relations import english_slot, project
+    prompt = 'They ___ seats before the show.'
+    pos = group('swap','exchange',explicit_only=True)
+    neg = group('swap','exchange',kind='confusable',cid='currency')
+    for g in (pos,neg):
+        for i,m in enumerate(g['members']):
+            m.update(anchor=str(i),pos='v.')
+    neg['members'][1]['member_ref']['usage_id']='money'
+    fp = english_slot(pos['members'][0],prompt,'swap')
+    pos['relations'][0]['condition_rules']={'only_slots':[fp]}
+    neg['relations'][0]['condition_rules']={'skip_slots':[fp]}
+    store.import_book('a','1',[neg])
+    assert decide(store,'swap','exchange',prompt).verdict=='unknown'
+    store.import_book('b','1',[pos])
+    assert decide(store,'swap','exchange',prompt).verdict=='valid_synonym'
+    assert decide(store,'swap','exchanged',prompt).verdict=='miss'
+    assert decide(store,'swap','exchange',prompt.replace('seats','money')).relation=='confusable'
+    assert decide(store,'swap','exchange',None).relation=='confusable'
+    assert decide(store,'exchange','swap',prompt).verdict!='valid_synonym'
+    assert project(neg,*neg['members'],prompt,'swap')[1].verdict=='unknown'
+    store.put_lock('fingerprint','exchange','deny')
+    assert decide(store,'swap','exchange',prompt,fingerprint='fingerprint').relation=='deny'
+
+
+def test_english_past_form_and_explicit_bare_exception(store):
+    from app.core.relations import english_slot, project
+    g=group('bid','offer',explicit_only=True)
+    for i,m in enumerate(g['members']):
+        m.update(anchor=str(i),pos='v.')
+    prompt='My uncle ___ two hundred dollars.'
+    fp=english_slot(g['members'][0],prompt,'bid')
+    g['relations'][0]['condition_rules']={'only_slots':[fp],'slot_forms':{fp:['offered']},'skip_bare_for':['0']}
+    store.import_book('a','1',[g])
+    assert project(g,*g['members'],prompt,'bid')[0]=='offered'
+    assert decide(store,'bid','offered',prompt).verdict=='valid_synonym'
+    assert decide(store,'bid','offer',prompt).verdict=='miss'
+    assert decide(store,'bid','offer',None).verdict=='unknown'
+    assert decide(store,'offer','bid',None).verdict=='valid_synonym'
+
+
+def test_reviewed_particle_before_a_preposition_still_checks_tense(store):
+    from app.core.relations import english_slot
+    g=group('proceed','go on',explicit_only=True)
+    for i,m in enumerate(g['members']):
+        m.update(anchor=str(i),pos='v.')
+    prompt='We will ___ with the meeting.'
+    fp=english_slot(g['members'][0],prompt,'proceed')
+    g['relations'][0]['condition_rules']={'only_slots':[fp]}
+    store.import_book('a','1',[g])
+    assert decide(store,'proceed','go on',prompt).verdict=='valid_synonym'
+    assert decide(store,'proceed','went on',prompt).verdict=='miss'
+    assert decide(store,'proceed','go on','We will ___ with the exam.').verdict=='miss'
+
+
+@pytest.mark.parametrize('rules',[{'only_slots':['text']},{'skip_slots':[]},{'skip_bare_for':['absent']},
+                                  {'slot_forms':{}},{'only_slots':[],'slot_forms':{'x':['anything']}}])
+def test_bad_english_slot_rules_are_rejected(store,rules):
+    g=group('story','tale')
+    g['relations'][0]['condition_rules']=rules
+    with pytest.raises(ValueError):
+        store.import_book('a','1',[g])
+
+
+def test_english_explicit_revision_does_not_reintroduce_obsolete_edges(store):
+    first=group('make','create','do',version=1)
+    first['relations']=[dict(type='near')]
+    current=group('make','create','produce',version=2,explicit_only=True)
+    store.import_book('a','2',[current])
+    store.import_book('b','1',[first])
+    assert decide(store,'make','do').verdict=='unknown'
+    assert decide(store,'create','produce').verdict=='unknown'
+    shown=store.visible_groups(ref('create'),'en',{'en:'+s for s in ['make','do','create','produce']})
+    assert {m['headword'] for m in shown[0]['members']}=={'make','create'}
+
+
 @pytest.mark.parametrize('kind', ['near', 'equiv', 'confusable'])
 @pytest.mark.parametrize('sentence', ['I see the ___.', None])
 def test_both_directions_and_modes(store,kind,sentence):
@@ -83,7 +159,7 @@ def test_bare_restrictions_are_scoped(store,flag,at_edge):
     (g['relations'][0] if at_edge else g)[flag] = flag=='context_required'
     store.import_book('a','1',[g])
     assert decide(store,'test','exam').verdict=='valid_synonym'
-    assert decide(store,'test','exam',None).verdict=='miss'
+    assert decide(store,'test','exam',None).verdict=='valid_synonym'
 
 
 @pytest.mark.parametrize('at_edge', [True, False])
@@ -96,10 +172,11 @@ def test_explicit_equivalence_overrides_near_only_for_same_usage(store, at_edge,
     for t,c in [('trash','garbage'),('garbage','trash')]:
         hit = decide(store,t,c,None)
         assert (hit.verdict,hit.relation) == ('valid_synonym','equiv')
-    assert decide(store,'trash','waste',None).verdict == 'miss'
+    assert decide(store,'trash','waste',None).verdict == 'valid_synonym'
     near['members'][1]['member_ref']['usage_id'] = 'u2'
     store.import_book('b','2',[near,eq])
-    assert decide(store,'trash','garbage',None).verdict == 'miss'
+    assert (decide(store,'trash','garbage',None).verdict,
+            decide(store,'trash','garbage',None).relation) == ('valid_synonym','equiv')
 
 
 @pytest.mark.parametrize('kind', ['confusable','narrower_of'])
@@ -250,7 +327,7 @@ def test_subgroup_roundtrip_recheck_and_rebinding(tmp_path):
 
 
 def test_bare_uses_reading_but_never_hidden_prompt_or_its_locks(tmp_path):
-    db,_,ctx,card = install(tmp_path,[group('test','exam',context_required=True)])
+    db,_,ctx,card = install(tmp_path,[group('test','exam',kind='confusable')])
     fp = context_fingerprint(ctx.sentence,'test','u1',sense_uid='en:test')
     db.relations.put_lock(fp,'exam','allow')
     sm = SessionManager(db)
@@ -403,14 +480,33 @@ def test_binding_cannot_bypass_independent_strict_pair(store):
 
 
 def test_revised_bare_policy_is_shared_by_both_paths(tmp_path):
-    db,_,ctx,card = install(tmp_path,[group('test','exam')])
+    db,_,ctx,card = install(tmp_path,[group('test','exam',allow_bare=False,context_required=True)])
     db.revise_entry(card.entry_id,{'gloss_l2':'an assessment'})
     sm = SessionManager(db)
     assert sm.submit_answer(card.card_id,ctx.id,'bare_cue',['exam'])['grade']['free_retry']
     assert practice(db,'exam','bare')['retry']
-    db.relations.revise('g',{'allow_bare':False})
+    db.relations.revise('g',{'relations':[{'from':'test','to':'exam','type':'confusable'}]})
     assert practice(db,'exam','bare')['verdict']=='miss'
     assert sm.submit_answer(card.card_id,ctx.id,'bare_cue',['exam'])['grade']['verdict']=='miss'
+
+
+def test_bare_near_synonym_grants_free_retry_without_stage_demotion(tmp_path):
+    g = group('pastor','minister',kind='near',allow_bare=False,context_required=True)
+    g['members'][0]['profile'] = '基督教负责管理堂会与带领敬拜的牧师'
+    g['members'][1]['profile'] = '获准主持宗教仪式的牧师或神职人员'
+    db,_,ctx,card = install(tmp_path,[g],name='pastor',sentence='Two young ___ spoke together.')
+    card.lifecycle_state = 'active'
+    card.stage = 3
+    db.update_card(card)
+    sm = SessionManager(db)
+    retry = sm.submit_answer(card.card_id,ctx.id,'bare_cue',['minister'])
+    assert not retry['committed']
+    assert retry['grade']['verdict'] == 'valid_synonym' and retry['grade']['free_retry'] is True
+    assert '获准主持宗教仪式的牧师或神职人员' in retry['grade']['feedback_detail']
+    assert '基督教负责管理堂会与带领敬拜的牧师' in retry['grade']['feedback_detail']
+    assert db.get_card(card.card_id).stage == 3
+    ok = sm.submit_answer(card.card_id,ctx.id,'bare_cue',['pastor'],attempt_number=2)
+    assert ok['committed'] and ok['grade']['verdict'] == 'exact' and ok['recall']['retry'] is True
 
 
 def test_rebind_retires_only_the_old_slots_lock(tmp_path):
