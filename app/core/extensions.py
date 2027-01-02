@@ -21,6 +21,72 @@ from app.core.importer import _normalize_lang, _normalized
 from app.plugins.registry import registry
 
 _APP_ID = 0x4C524558  # LREX, prevent accidental use of a user or seed database
+_MAX_DICT_FILE_BYTES = 256 * 1024 * 1024
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+DEFAULT_WIKDICT_NAME = "WikDict 德汉"
+DEFAULT_WIKDICT_VERSION = "sqlite-v2"
+DEFAULT_WIKDICT_LICENSE = "WikDict / Wiktionary contributors · CC BY-SA 4.0 · https://www.wikdict.com/de-zh/ · 德汉释义合并"
+DEFAULT_ECDICT_NAME = "ECDICT"
+DEFAULT_ECDICT_VERSION = "39cfb967"
+DEFAULT_ECDICT_LICENSE = "ECDICT · Linwei · MIT · https://github.com/skywind3000/ECDICT"
+
+
+def _check_sqlite_header(path: Path) -> Path:
+    path = Path(path)
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("词典 SQLite 文件不存在或包含符号链接")
+    size = path.stat().st_size
+    if not 0 < size <= _MAX_DICT_FILE_BYTES:
+        raise ValueError("词典 SQLite 文件为空或超过 256 MiB")
+    with path.open("rb") as fh:
+        if fh.read(16) != _SQLITE_MAGIC:
+            raise ValueError("所选文件不是有效的 SQLite 3 数据库")
+    return path.resolve()
+
+
+def _iter_wikdict_pairs(path: Path) -> Iterator[tuple[str, str]]:
+    resolved = _check_sqlite_header(path)
+    try:
+        with closing(sqlite3.connect(resolved.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            has_table = db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('table','view') AND name='simple_translation' LIMIT 1"
+            ).fetchone()
+            if not has_table:
+                raise ValueError("所选 SQLite 文件缺少 simple_translation 表，请确认来自 WikDict 官方下载站")
+            query = "SELECT written_rep, trans_list FROM simple_translation ORDER BY max_score DESC, written_rep"
+            for word, text in db.execute(query):
+                if isinstance(word, str) and word.strip() and isinstance(text, str) and text.strip():
+                    w = word.strip()
+                    for part in text.split(" | "):
+                        p = part.strip()
+                        if p:
+                            yield w, p
+    except sqlite3.Error as exc:
+        raise ValueError("读取 WikDict SQLite 词典失败，请确认文件完整且未损坏") from exc
+
+
+def read_wikdict_sqlite(primary_path: Path, reverse_path: Path | None = None) -> Iterator[str]:
+    """Read WikDict sqlite/2 (or wdweb) DBs read-only and yield unified Engel JSONL rows."""
+    direct: dict[str, dict[str, None]] = {}
+    for de, zh in _iter_wikdict_pairs(primary_path):
+        direct.setdefault(de, {})[zh] = None
+    if not direct:
+        raise ValueError("未找到德汉记录，请核对下载来源和格式")
+
+    reverse: dict[str, dict[str, None]] = {}
+    if reverse_path is not None:
+        for _zh, de in _iter_wikdict_pairs(reverse_path):
+            if de not in direct:
+                reverse.setdefault(de, {})[_zh] = None
+
+    for word, meanings in direct.items():
+        entry = {"id": word, "headword": word, "gloss_zh": "；".join(meanings)}
+        yield json.dumps(entry, ensure_ascii=False) + "\n"
+    for word, meanings in reverse.items():
+        values = list(meanings)[:10]
+        entry = {"id": word, "headword": word, "gloss_zh": "反查参考：" + "；".join(values)}
+        yield json.dumps(entry, ensure_ascii=False) + "\n"
 
 
 def _required(value: Any, field: str) -> str:
@@ -190,6 +256,46 @@ class Extensions:
                 raise ValueError("词典内容为空")
             db.execute("UPDATE packs SET count=? WHERE id=?", (count, pack_id))
         return dict(lang=lang, name=name, version=version, license_text=license_text, count=count, skipped=skipped)
+
+    def install_wikdict_sqlite(
+        self,
+        primary_path: Path,
+        reverse_path: Path | None = None,
+        *,
+        name: str = "",
+        version: str = "",
+        license_text: str = "",
+    ) -> dict:
+        """Install WikDict de-zh (and optional zh-de reverse) directly without convert.py."""
+        final_name = (name or "").strip() or DEFAULT_WIKDICT_NAME
+        final_version = (version or "").strip() or DEFAULT_WIKDICT_VERSION
+        default_lic = DEFAULT_WIKDICT_LICENSE + ("（含汉德反查）" if reverse_path is not None else "")
+        final_license = (license_text or "").strip() or default_lic
+        return self.install(
+            read_wikdict_sqlite(primary_path, reverse_path),
+            "de",
+            final_name,
+            final_version,
+            final_license,
+        )
+
+    def install_ecdict_file(
+        self,
+        csv_path: Path,
+        *,
+        name: str = "",
+        version: str = "",
+        license_text: str = "",
+    ) -> dict:
+        """Stream an ECDICT CSV file directly into the extension dictionary store."""
+        path = Path(csv_path)
+        if path.is_symlink() or not path.is_file():
+            raise ValueError("ECDICT CSV 文件不存在或包含符号链接")
+        final_name = (name or "").strip() or DEFAULT_ECDICT_NAME
+        final_version = (version or "").strip() or DEFAULT_ECDICT_VERSION
+        final_license = (license_text or "").strip() or DEFAULT_ECDICT_LICENSE
+        with path.open("r", encoding="utf-8-sig", newline="") as stream:
+            return self.install(stream, "en", final_name, final_version, final_license)
 
     def list_packs(self, lang: str) -> list[dict]:
         with self._connect() as db:

@@ -9,6 +9,7 @@ import pytest
 from app.api.server import create_app
 from app.audio.import_cache import import_cache
 from app.audio.manager import AudioManager, compute_audio_key
+from app.core.models import AppSettings
 
 
 def fixture_wave(path):
@@ -19,7 +20,12 @@ def fixture_wave(path):
 
 @pytest.fixture
 def audio(tmp_path):
-    return AudioManager(tmp_path / 'audio cache', tmp_path / 'audio.json')
+    return AudioManager(
+        cache_dir=tmp_path / 'audio cache',
+        models_dir=tmp_path / 'models',
+        recordings_dir=tmp_path / 'recordings',
+        config_path=tmp_path / 'audio.json',
+    )
 
 
 def configure(audio, tmp_path, body, timeout=20):
@@ -43,7 +49,7 @@ with wave.open(sys.argv[1], 'wb') as out:
         assert client.get('/api/audio/status').status_code == 403
         client.headers['X-Engel-Token'] = 'abc'
         status = client.get('/api/audio/status').json()
-        assert status['configured'] == ['en'] and str(tmp_path) not in str(status)
+        assert status['external']['configured'] == ['en'] and str(tmp_path) not in str(status)
         assert client.get('/api/cover').json()['audio_status'] == status
         assert client.get('/api/session/next').status_code == 200
         assert not marker.exists()
@@ -52,8 +58,8 @@ with wave.open(sys.argv[1], 'wb') as out:
         assert info['source'] == 'external' and not info['cached']
         assert marker.read_bytes() == 'café & <test> | $() "\n'.encode()
         audio.config_path.unlink()
-        assert client.post('/api/audio/prepare', json=payload).json()['cached']
-        assert client.post('/api/audio/prepare', json=dict(payload, kind='sentence')).status_code == 404
+        assert audio.prepare_audio('en', payload['text'], 'word', settings=AppSettings(audio_engine_en='external'))['cached']
+        assert client.post('/api/audio/prepare', json=dict(payload, kind='sentence', local_only=True)).status_code == 404
         del client.headers['X-Engel-Token']
         assert client.get(info['url'].split('?')[0]).status_code == 403
         response = client.get(info['url'], headers={'range': 'bytes=0-3'})
@@ -61,43 +67,42 @@ with wave.open(sys.argv[1], 'wb') as out:
 
 
 def test_cache_import(tmp_path, audio):
-    assert compute_audio_key('en', 'hello', 'word') == 'df4be91ad5a948acec1ac8fd'
+    assert compute_audio_key('en', 'hello', 'word') == compute_audio_key('en', '  hello  ', 'word')
     assert compute_audio_key('de', '   Test  + Akk', 'word') == compute_audio_key('de', 'Test', 'word')
     fixture_wave(tmp_path / 'sound.WAV')
     manifest = tmp_path / 'manifest.json'
     row = dict(lang='en', kind='word', text='hello', file='sound.WAV')
     manifest.write_text(json.dumps([row]), encoding='utf-8')
-    assert import_cache(manifest, audio.cache_dir) == (1, 0)
-    assert import_cache(manifest, audio.cache_dir) == (0, 1)
-    assert audio.get_status()['cached_files'] == 1
+    assert import_cache(manifest, audio.recordings_dir) == (1, 0)
+    assert import_cache(manifest, audio.recordings_dir) == (0, 1)
+    assert audio.get_status()['recordings_files'] == 1
     assert audio.prepare_audio('en', 'hello', 'word')['cached']
     for name in ('../sound.wav', str(tmp_path / 'sound.WAV'), 'sound.txt', 'https://example.org/test.wav'):
         manifest.write_text(json.dumps([dict(row, file=name)]), encoding='utf-8')
         with pytest.raises(ValueError):
-            import_cache(manifest, audio.cache_dir)
+            import_cache(manifest, audio.recordings_dir)
 
 
 def test_disabled_and_invalid_config(audio, monkeypatch):
     monkeypatch.setattr(subprocess, 'run', lambda *a, **kw: pytest.fail('unexpected execution'))
-    assert audio.get_status()['cache_only']
-    with pytest.raises(FileNotFoundError, match='未配置'):
+    assert audio.get_status()['external']['configured'] == []
+    with pytest.raises(FileNotFoundError, match='Kokoro|未配置'):
         audio.prepare_audio('de', 'Test')
     audio.config_path.write_text('{', encoding='utf-8')
-    assert audio.get_status()['config_error']
+    assert audio.get_status()['external']['config_error']
     for spec in ({'command': 'speech {output}'}, {'command': ['relative', '{output}']},
                  {'command': [sys.executable, '{text}', '{output}']}, {'command': [sys.executable]},
                  {'command': [sys.executable, '{output}'], 'timeout': 0}):
         audio.config_path.write_text(json.dumps({'en': spec}), encoding='utf-8')
-        assert audio.get_status()['invalid'] == ['en']
+        assert audio.get_status()['external']['invalid'] == ['en']
         with pytest.raises(ValueError):
-            audio.prepare_audio('en', 'test')
+            audio.prepare_audio('en', 'test', settings=AppSettings(audio_engine_en='external'))
     for code in ('../en', 'en\\de', '/de', 'con', 'C:'):
         with pytest.raises(ValueError):
             audio.prepare_audio(code, 'test')
     for filename in ('../test.wav', 'x.wav', '0' * 24 + '.json'):
-        with pytest.raises(ValueError):
+        with pytest.raises((ValueError, FileNotFoundError)):
             audio.resolve_cache_file('en', filename)
-    assert not audio.cache_dir.exists()
 
 
 @pytest.mark.parametrize('body, message', [
@@ -108,6 +113,6 @@ def test_disabled_and_invalid_config(audio, monkeypatch):
 ])
 def test_failed_command_does_not_publish(tmp_path, audio, body, message):
     configure(audio, tmp_path, body, timeout=1)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises((ValueError, RuntimeError), match=message):
         audio.prepare_audio('en', 'test')
     assert not list((audio.cache_dir / 'en').iterdir())

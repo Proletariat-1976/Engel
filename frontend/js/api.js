@@ -44,7 +44,6 @@ async function request(path, options = {}) {
 }
 
 export const api = {
-  audioGuide() { return request('/api/audio/guide'); },
   getVersion() { return request('/api/health').then(info => info.version); },
   lookup(params, signal) { return request(`/api/lookup?${new URLSearchParams(params)}`, {signal, cache:'no-store'}); },
   profiles() { return request('/api/profiles'); },
@@ -155,14 +154,17 @@ export const api = {
   },
   startPractice(data) { return request('/api/practice/start', {method:'POST', body:JSON.stringify(data)}); },
   practiceAction(data) { return request('/api/practice/action', {method:'POST', body:JSON.stringify(data)}); },
-  practiceAudio(round_id, index) {
-    return request('/api/practice/audio', {method:'POST', body:JSON.stringify({round_id, index})});
+  practiceAudio(round_id, index, form_index) {
+    return request('/api/practice/audio', {method:'POST', body:JSON.stringify({round_id, index, form_index})});
   },
   saveBook(data) { return request('/api/books', {method:'POST', body: JSON.stringify(data)}); },
   removeBook(id) { return request(`/api/books/${encodeURIComponent(id)}`, {method:'DELETE'}); },
   removeBooks(lang,ids) { return request('/api/books/remove', {method:'POST', body:JSON.stringify({lang,ids})}); },
   editPersonal(id,fields,translations) {
     return request(`/api/entries/personal/${encodeURIComponent(id)}`, {method:'PATCH', body:JSON.stringify({fields,translations})});
+  },
+  reviseEntry(id, fields) {
+    return request(`/api/entries/custom/${encodeURIComponent(id)}`, {method:'PATCH', body:JSON.stringify(fields)});
   },
   reviseContext(id, fields) {
     return request(`/api/contexts/${encodeURIComponent(id)}`, {method:'PATCH', body:JSON.stringify(fields)});
@@ -275,19 +277,181 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
-  prepareAudio(lang, text, kind = "sentence") {
-    return request("/api/audio/prepare", {
+  getOfficialWordbooks() {
+    return request("/api/wordbooks/official");
+  },
+  previewBatchWordbooks(payload) {
+    return request("/api/wordbooks/batch/preview", {
       method: "POST",
-      body: JSON.stringify({ lang, text, kind }),
+      body: JSON.stringify(payload),
     });
   },
-  prepareCardCueAudio(cardId, contextId = null, target = "word") {
+  applyBatchWordbooks(payload) {
+    return request("/api/wordbooks/batch/apply", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  startBatchWordbooks(payload) {
+    return request("/api/wordbooks/batch/start", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  getBatchWordbooksStatus() {
+    return request("/api/wordbooks/batch/status");
+  },
+  rollbackWordbookUpgrade(payload) {
+    return request("/api/wordbooks/upgrade/rollback", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  dismissWordbookUpgrade() {
+    return request("/api/wordbooks/upgrade/dismiss", {
+      method: "POST",
+    });
+  },
+  prepareAudio(lang, text, kind = "sentence", localOnly = false) {
+    return request("/api/audio/prepare", {
+      method: "POST",
+      body: JSON.stringify({ lang, text, kind, local_only: localOnly }),
+    });
+  },
+  prepareCardCueAudio(cardId, contextId = null, target = "word", form_index) {
     return request("/api/audio/card-cue", {
       method: "POST",
-      body: JSON.stringify({ card_id: cardId, context_id: contextId, target }),
+      body: JSON.stringify({ card_id: cardId, context_id: contextId, target, form_index }),
     });
   },
   getAudioStatus() {
     return request("/api/audio/status");
+  },
+  clearAudioCache(keepHuman = true) {
+    return request("/api/audio/cache/clear", {
+      method: "POST",
+      body: JSON.stringify({ keep_human: keepHuman }),
+    });
+  },
+  downloadAudioModel(lang) {
+    return request("/api/audio/models/download", {
+      method: "POST",
+      body: JSON.stringify({ lang }),
+    });
+  },
+  getAudioPrewarmBooks(lang) {
+    return request(`/api/audio/prewarm/books?${new URLSearchParams({ lang })}`);
+  },
+  startAudioPrewarm(bookId) {
+    return request("/api/audio/prewarm/start", {
+      method: "POST",
+      body: JSON.stringify({ book_id: bookId }),
+    });
+  },
+  pauseAudioPrewarm() {
+    return request("/api/audio/prewarm/pause", { method: "POST" });
+  },
+  resumeAudioPrewarm() {
+    return request("/api/audio/prewarm/resume", { method: "POST" });
+  },
+  cancelAudioPrewarm() {
+    return request("/api/audio/prewarm/cancel", { method: "POST" });
+  },
+  getAudioPrewarmStatus() {
+    return request("/api/audio/prewarm/status");
+  },
+  openWindowsSpeechSettings() {
+    return request("/api/system/open-speech-settings", { method: "POST" });
+  },
+  getComponents() {
+    return request("/api/components");
+  },
+  getComponentJob() {
+    return request("/api/components/job");
+  },
+  installComponent(componentId, confirmed = false) {
+    return request(`/api/components/${encodeURIComponent(componentId)}/install`, {
+      method: "POST",
+      body: JSON.stringify({ confirmed: Boolean(confirmed) }),
+    });
+  },
+  uploadComponentFile(componentId, filename, file) {
+    return request(`/api/components/${encodeURIComponent(componentId)}/upload?${new URLSearchParams({ filename })}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+  },
+  cancelComponentJob() {
+    return request("/api/components/job/cancel", { method: "POST" });
+  },
+  verifyComponent(componentId) {
+    return request(`/api/components/${encodeURIComponent(componentId)}/verify`, { method: "POST" });
+  },
+  uninstallComponent(componentId) {
+    return request(`/api/components/${encodeURIComponent(componentId)}`, { method: "DELETE" });
+  },
+  installWikdictSqlite(params, file) {
+    return request(`/api/dictionaries/wikdict?${new URLSearchParams(params)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+  },
+  getOnboardingState() {
+    return request("/api/onboarding/state");
+  },
+  startFreshOnboarding(payload) {
+    return request("/api/onboarding/start-fresh", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  startCustomOnboarding(payload) {
+    return request("/api/onboarding/start-custom", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  restoreOnboardingProfile(profile, file, activate = true) {
+    const params = new URLSearchParams({ ...profile, activate: String(Boolean(activate)) });
+    return request(`/api/onboarding/restore?${params.toString()}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/octet-stream" },
+      body: file,
+    });
+  },
+  cleanupInterruptedRestores() {
+    return request("/api/onboarding/cleanup-interrupted", { method: "POST" });
+  },
+  dismissOnboarding() {
+    return request("/api/onboarding/dismiss", { method: "POST" });
+  },
+  inspectLegacyFolder(source_path) {
+    return request("/api/legacy-migration/inspect", {
+      method: "POST",
+      body: JSON.stringify({ source_path }),
+    });
+  },
+  applyLegacyMigration(payload) {
+    return request("/api/legacy-migration/apply", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  },
+  getPendingAudioConfig() {
+    return request("/api/legacy-migration/pending-audio-config");
+  },
+  confirmPendingAudioConfig(expected_sha256, activate) {
+    return request("/api/legacy-migration/confirm-audio-config", {
+      method: "POST",
+      body: JSON.stringify({ expected_sha256, activate: Boolean(activate) }),
+    });
+  },
+  openDataDir() {
+    return request("/api/system/open-data-dir", { method: "POST" });
+  },
+  pickFolder() {
+    return request("/api/system/pick-folder", { method: "POST" });
   },
 };

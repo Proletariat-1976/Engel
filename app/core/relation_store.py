@@ -694,6 +694,12 @@ class RelationStore:
         ceiling = levels.get(max_level.upper(),7)
         result = []
         for group in (groups if groups is not None else self.groups_for(member_ref,lang)):
+            # A single approved answer has no general comparison to display on a card.
+            if lang == 'en' and len(group['members']) == 2 and len(group['relations']) == 1:
+                rules = group['relations'][0].get('condition_rules', {})
+                if (len(rules.get('only_slots', ())) == 1 and
+                        all(m.get('anchor') in rules.get('skip_bare_for', ()) for m in group['members'])):
+                    continue
             members = [m for m in group['members'] if 'sense_uid' in m['member_ref'] and not m.get('candidate_only')
                        and m['member_ref']['sense_uid'] in installed_senses
                        and levels.get(m.get('cefr_level','').upper(),7)<=ceiling]

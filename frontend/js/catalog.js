@@ -13,15 +13,6 @@ export const displayGloss = entry => firstText(entry.gloss_en, entry.extra_field
   entry.gloss_bridge, entry.gloss_zh, entry.gloss_l2);
 export const displayTranslation = example => firstText(example.translation_en, example.translation_zh, example.translation);
 
-function readPackage(file) {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(reader.result.split(',')[1]);
-    reader.onerror = () => reject(reader.error);
-    reader.readAsDataURL(file);
-  });
-}
-
 // Keep the original payload and the server's choices together. Discard late reads
 // or previews after edits, even when the user switches back to the same book.
 export function bindBatch({ lang, showToast, study, browse, renderNotes }) {
@@ -35,43 +26,19 @@ export function bindBatch({ lang, showToast, study, browse, renderNotes }) {
   const language = byId('imp-lang');
   const label = byId('imp-file-name');
   const formats = label.textContent;
-  const placeholder = raw.placeholder;
   const preview = byId('btn-imp-preview');
-  let vbook = null;
   let revision = 0;
-  let sourceOption;
-  let ordinaryTarget = book.value;
 
   function invalidate() {
     revision++;
     if (slot.hasChildNodes()) slot.innerHTML = '<p class="book-note">导入条件已变，请重新解析并预览。</p>';
     preview.disabled = false;
   }
-  function setPackage(data) {
-    vbook = data;
-    if (vbook && !sourceOption) {
-      ordinaryTarget = book.value;
-      const label = book.selectedOptions[0]?.text || '个人词本';
-      sourceOption = new Option(`按包来源处理（认读及已安装官方册自动匹配；其他默写到 ${label}）`, '', false, true);
-      book.prepend(sourceOption);
-      sourceOption.selected = true;
-    } else if (!vbook && sourceOption) {
-      const selected = sourceOption.selected;
-      sourceOption.remove();
-      sourceOption = null;
-      if (selected) book.value = ordinaryTarget;
-    }
-    raw.disabled = !!vbook;
-    raw.placeholder = vbook ? '已选择 .vbook 词书包。清空后可改为粘贴文本。' : placeholder;
-    if (vbook) raw.dataset.package = 'true';
-    else delete raw.dataset.package;
-  }
   [book, level, language].forEach(el => el.addEventListener('change', invalidate));
   domain.addEventListener('input', invalidate);
   raw.addEventListener('input', () => { label.textContent = formats; invalidate(); });
   byId('btn-imp-clear').onclick = () => {
     invalidate();
-    setPackage(null);
     raw.value = '';
     label.textContent = formats;
     slot.replaceChildren();
@@ -87,25 +54,26 @@ export function bindBatch({ lang, showToast, study, browse, renderNotes }) {
     try {
       if (file.size > 16 * 1024 * 1024) throw new Error('词书文件不能超过 16 MiB');
       const binary = /\.vbook$/i.test(file.name);
-      const data = binary ? await readPackage(file) : await file.text();
+      if (binary) {
+        showToast('整本 .vbook 词书包已移至「管理词书」，请前往书架批量导入或升级');
+        return;
+      }
+      const data = await file.text();
       if (!slot.isConnected || current !== revision) return;
       if (!data) throw new Error('文件为空');
-      raw.value = binary ? '' : data;
-      setPackage(binary ? data : null);
+      raw.value = data;
       label.textContent = file.name;
       runPreview();
     } catch (err) { showToast(`读取文件失败：${err.message}`); }
   };
 
   async function runPreview(reviseFields = false) {
-    if (!vbook && !raw.value.trim()) return showToast('请粘贴词表或选择文件');
+    if (!raw.value.trim()) return showToast('请粘贴词表或选择文件');
     const current = ++revision;
     const choice = book.value;
     const data = {
-      default_lang: lang, raw_text: vbook ? '' : raw.value,
-      book_id: choice || ordinaryTarget, domain: domain.value.trim(), level: level.value,
-      ...(vbook ? { vbook } : {}),
-      ...(vbook && !choice ? {prefer_package_target:true} : {}),
+      default_lang: lang, raw_text: raw.value,
+      book_id: choice, domain: domain.value.trim(), level: level.value,
       ...(reviseFields === true ? {revise_fields:true} : {}),
     };
     const valid = () => slot.isConnected && revision === current && language.value === lang && book.value === choice &&
@@ -125,7 +93,8 @@ export function bindBatch({ lang, showToast, study, browse, renderNotes }) {
           const out = await api.commitBatchImport({ ...data, selections, fingerprint: res.fingerprint,
             skip_duplicates: true, skip_stage0: skipStage0 });
           if (!valid()) return;
-          const summary = res.root_summary?.only ? '已更新当前档案的词根索引。' : `新建 ${out.imported_count} · 新关联 ${out.linked_count} · 更新 ${out.updated_count} · 补充例句 ${out.added_examples} · 退休 ${out.retired_examples || 0} · 恢复 ${out.restored_examples || 0} · 冲突未导入 ${out.blocked_count || 0} · 待补全 ${out.pending_count} · 语音排队 ${out.audio_queued} · 错误 ${out.error_count}`;
+          const queuedNote = out.audio_queued > 0 ? ` · 语音排队 ${out.audio_queued}` : '';
+          const summary = res.root_summary?.only ? '已更新当前档案的词根索引。' : `新建 ${out.imported_count} · 新关联 ${out.linked_count} · 更新 ${out.updated_count} · 补充例句 ${out.added_examples} · 退休 ${out.retired_examples || 0} · 恢复 ${out.restored_examples || 0} · 冲突未导入 ${out.blocked_count || 0} · 待补全 ${out.pending_count}${queuedNote} · 错误 ${out.error_count}`;
           slot.innerHTML = `<div class="step-card">
             <strong style="color:var(--ok)">${esc(summary)}</strong>
             ${importIssues(out.warnings, '导入提醒', 'warn')}
@@ -290,17 +259,17 @@ function renderPreview(slot, res, title, renderNotes, commit) {
 }
 
 export function openBookTools(book, openModal, showToast, copyText) {
-  openModal(`导出与补全 · ${book.title}`, `
+  openModal(`${book.can_capture ? '导出与补全' : '导出'} · ${book.title}`, `
     <div class="book-note">导出这本词书的所有义项，不含个人学习进度。分享前请确认内容授权。</div>
     <div class="toolbar-group">
       <button class="btn btn-sm" data-export="vbook">导出 .vbook 词书包</button>
       <button class="btn btn-sm" data-export="txt">导出 TXT</button>
     </div>
-    <div class="step-card">
-      <div class="book-note">缺少释义或例句？复制提示词给外部 AI，再到「批量导入」粘贴结果，选择目标词书并预览。</div>
+    ${book.can_capture ? `<div class="step-card">
+      <div class="book-note">缺少释义或例句？复制提示词给外部 AI，再到「批量录词」粘贴结果，选择目标词书并预览。</div>
       <button class="btn btn-primary btn-sm" id="btn-book-prompt">复制待补全提示词</button>
       <pre class="prompt-pre" hidden></pre>
-    </div>`, body => {
+    </div>` : ''}`, body => {
     body.querySelectorAll('[data-export]').forEach(btn => {
       btn.onclick = async () => {
         btn.disabled = true;
@@ -320,6 +289,7 @@ export function openBookTools(book, openModal, showToast, copyText) {
       };
     });
     const promptBtn = body.querySelector('#btn-book-prompt');
+    if (!promptBtn) return;
     const pre = body.querySelector('pre');
     promptBtn.onclick = async () => {
       promptBtn.disabled = true;
@@ -347,8 +317,8 @@ export function openDictionaries(lang, openModal, showToast, onChange = () => {}
         <label>版本<input name="version" class="input" required placeholder="如 1.0"></label>
       </div>
       <label>授权说明<textarea name="license_text" class="textarea" rows="2" required placeholder="请填写词典的授权或使用许可"></textarea></label>
-      <label>本地文件（UTF-8，最大 256 MiB）<input class="input" name="file" type="file" required accept=".jsonl,.txt${lang === 'en' ? ',.csv' : ''}"></label>
-      <div class="book-note">JSONL 每行一个对象，含 headword、gloss_zh。${lang === 'en' ? '也可使用带 word、translation 列的 ECDICT CSV。' : ''}</div>
+      <label>本地文件（UTF-8，最大 256 MiB）<input class="input" name="file" type="file" required accept=".jsonl,.txt${lang === 'en' ? ',.csv' : ',.sqlite3,.db'}"></label>
+      <div class="book-note">JSONL 每行一个对象，含 headword、gloss_zh。${lang === 'en' ? '也可直接选择带 word、translation 列的 ECDICT CSV。' : '也可直接选择 WikDict sqlite/2 或 wdweb 的 de-zh.sqlite3（自动填入默认名称与署名，无需 convert.py）。'}</div>
       <button class="btn btn-primary btn-sm" type="submit" disabled>安装或更新</button>
     </form>
     <div class="book-note" role="status" id="dict-status"></div>`, body => {
@@ -388,16 +358,41 @@ export function openDictionaries(lang, openModal, showToast, onChange = () => {}
         return `已卸载「${item.name}」`;
       });
     };
+    form.elements.file.addEventListener('change', () => {
+      const f = form.elements.file.files?.[0];
+      if (!f) return;
+      const lower = f.name.toLowerCase();
+      if (lang === 'en' && lower === 'ecdict.csv') {
+        if (!form.elements.namedItem('name').value.trim()) form.elements.namedItem('name').value = 'ECDICT';
+        if (!form.elements.version.value.trim()) form.elements.version.value = '39cfb967';
+        if (!form.elements.license_text.value.trim()) form.elements.license_text.value = 'ECDICT · Linwei · MIT · https://github.com/skywind3000/ECDICT';
+      } else if (lang === 'de' && (lower.endsWith('.sqlite3') || lower.endsWith('.db'))) {
+        if (!form.elements.namedItem('name').value.trim()) form.elements.namedItem('name').value = 'WikDict 德汉';
+        if (!form.elements.version.value.trim()) form.elements.version.value = 'sqlite-v2';
+        if (!form.elements.license_text.value.trim()) form.elements.license_text.value = 'WikDict / Wiktionary contributors · CC BY-SA 4.0 · https://www.wikdict.com/de-zh/ · 德汉释义合并';
+      }
+    });
     form.onsubmit = e => {
       e.preventDefault();
       const fields = form.elements;
+      const file = fields.file.files[0];
       const name = fields.namedItem('name').value.trim();
       if (submit.disabled || !name) return showToast('请填写词典名称');
-      if (fields.file.files[0].size > 256 * 1024 * 1024) return showToast('词典文件不能超过 256 MiB');
+      if (file.size > 256 * 1024 * 1024) return showToast('词典文件不能超过 256 MiB');
       if (items.some(item => item.name === name) && !confirm(`用所选文件替换「${name}」的全部内容？`)) return;
+      const lower = file.name.toLowerCase();
       change(async () => {
+        if (lang === 'de' && (lower.endsWith('.sqlite3') || lower.endsWith('.db'))) {
+          const result = await api.installWikdictSqlite({
+            name,
+            version: fields.version.value.trim(),
+            license_text: fields.license_text.value.trim(),
+          }, file);
+          form.reset();
+          return `已直读安装「${result.name}」：${result.count} 条`;
+        }
         const result = await api.installDictionary({ name, lang, version: fields.version.value.trim(),
-          license_text: fields.license_text.value.trim(), raw_text: await fields.file.files[0].text() });
+          license_text: fields.license_text.value.trim(), raw_text: await file.text() });
         form.reset();
         return `已安装「${name}」：${result.count} 条，跳过 ${result.skipped} 条`;
       });

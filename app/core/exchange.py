@@ -26,6 +26,7 @@ _HEADERS = {
     'level': '等级', 'author': '作者', 'version': '词书版本', 'source': '来源', 'course_schema': '课程格式',
     'license_text': '授权',
     'study_mode': '学习模式',
+    'min_app_version': '最低程序版本',
 }
 _SENSE = (
     'lang', 'entry_type', 'headword', 'lemma_uid', 'sense_uid', 'sense_key', 'pos',

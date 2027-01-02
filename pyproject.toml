@@ -1,8 +1,7 @@
 [project]
 name = "engel"
-version = "1.1.1"
+version = "1.2.0"
 description = "Engel: Local-first active output vocabulary and morphology trainer (EN/DE, plugin-extensible)"
-license = { file = "LICENSE" }
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "fastapi>=0.115.0",
@@ -14,9 +13,14 @@ dependencies = [
 ]
 
 [dependency-groups]
+voice = ["kokoro-onnx==0.6.1"]
+translation = ["ctranslate2==4.9.5", "sentencepiece==0.2.3"]
 dev = [
     "pytest>=8.3.0",
 ]
+
+[tool.uv]
+default-groups = ["dev", "voice", "translation"]
 
 [project.scripts]
 engel = "app.main:run_desktop"
@@ -32,4 +36,5 @@ packages = ["app"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+cache_dir = "build/cache/pytest"
 tmp_path_retention_policy = "none"

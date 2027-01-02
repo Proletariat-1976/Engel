@@ -1,8 +1,15 @@
 # Engel 运行说明
 
-**选择入口**：[Windows 便携版从零安装](docs/从零安装.md) · [本机助手任务单](docs/给本机助手的安装任务单.md) · [自行构建便携包](packaging/README.md)。只想运行发布版，解压后双击 `Start.bat` 即可。下方的 `.venv` 命令用于源码版。
+**选择入口**：[首页说明](README.md) · [升级与迁移指南](docs/升级指南.md) · [自行构建安装包与便携包](packaging/README.md) · [手工安装参考](docs/advanced/从零安装.md)。只想使用发行版，推荐直接运行 `Engel-Setup-x64.exe` 安装，或解压 `Engel-Portable-x64.zip` 后双击 `Start.bat`。下方的 `.venv` 命令仅用于源码版。
 
-**从 1.0.0 或 1.1.0 升级**：先读[升级指南](docs/升级指南.md)。备份旧档案，将新版放到新目录，恢复并切换档案后再更新词书。
+## 发行包与数据目录
+
+Engel 1.2.0 的安装版与便携版共享同一套运行代码，均内置官方九册词书（英语 A1–C2 为 2.6.5，德语 A1–B1 为 2.6.4，共 13,482 张词卡）：
+
+- **安装版（`Engel-Setup-x64.exe`）**：默认用户级安装至 `%LOCALAPPDATA%\Programs\Engel\`，无需管理员权限；用户数据独立保存在 `%LOCALAPPDATA%\Engel\`（包含 `profiles/`、`components/`、`recordings/`、`cache/`、`backups/`、`logs/`）。覆盖升级与卸载默认保留用户数据。
+- **便携版（`Engel-Portable-x64.zip`）**：所有运行数据保存在解压目录的 `data/` 下。
+
+可选的高清语音（Kokoro）、离线词典（ECDICT、WikDict `sqlite/2` 精简版）与离线划词翻译（Argos）优先通过软件内「设置 → 扩展组件中心」按需安装或导入本地文件。详见 [升级指南](docs/升级指南.md) 与 [高级文档](docs/advanced/)。
 
 ## 源码运行
 
@@ -16,40 +23,24 @@ uv sync --frozen --no-install-project
 .\.venv\Scripts\python.exe -E -s -B -X utf8 -m app.main
 ```
 
-第一行仅清除本次终端可能继承的环境路径覆盖，不修改系统设置。项目使用 CPython 3.12 和根目录自己的 `.venv`。`uv.lock` 已随源码提供，无需重新解析依赖。这里直接从源码启动，不要只复制 `app` 或只安装 Python wheel；界面和离线教程还需要相邻的 `frontend` 和 `docs`。
+第一行仅清除本次终端可能继承的环境路径覆盖，不修改系统设置。项目使用 CPython 3.12 和根目录自己的 `.venv`。`uv.lock` 已随源码提供，无需重新解析依赖。这里直接从源码启动，不要只复制 `app` 或只安装 Python wheel；界面、词书和文档还需要相邻的 `frontend`、`wordbooks` 和 `docs`。
 
-- 双击 `launch_engel.vbs` 静默启动；双击 `launch_engel.bat` 查看控制台。两者只读取项目内的虚拟环境，不自动安装软件。
+- 双击 `launch_engel.vbs` 静默启动；双击 `launch_engel.bat` 查看控制台。可通过环境变量 `ENGEL_VENV` 指定其他 CPython 3.12 虚拟环境，未设置时默认使用项目内的 `.venv`。
 - 只需本地服务时运行 `.\launch_engel.bat --server-only`，用浏览器打开控制台打印的本机地址，按 Ctrl+C 退出。默认在 `127.0.0.1` 选择空闲端口，请勿转发到公网。不要同时启动多个服务写同一份数据。
-- 若启动失败，检查目录写权限和 `data/user/startup_error.log`（如有）。反馈问题前请移除路径、用户名和个人内容。
+- 若启动失败，检查目录写权限和日志目录中的 `startup_error.log`（如有）。反馈问题前请移除路径、用户名和个人内容。
 
-## 本地数据
+## 本地数据与音频
 
-首次运行创建 `data/user` 与 `data/lexicons`。前者保存档案和音频缓存，后者存放本地词库数据库。没有种子词、试用词包或引文文件也可启动。请不要将 `data` 加入版本库。
-
-在设置中备份当前档案，恢复时使用新名字并切换核对。`.vprofile` 是未加密的私人档案，不是分享用的 `.vbook`。需要完整迁移时先退出，再单独备份整个 `data` 目录；不要在新机器上直接沿用未检查的外部程序配置。
-
-音频为可选功能。各档案共用本机 `data/audio.json`，音频缓存按档案隔离。未配置时只查本地缓存。可在设置里关闭自动朗读，按键音效独立控制。详见 [音频教程](docs/外部音频生成器下载与导入教程.md) 和 [制书指南](docs/批量制作词包指南.md)。
+- `.vprofile` 是未加密的个人学习档案备份，包含已装词书、个人词条、复习记录、排期与词根数据，不是用来分享词书的 `.vbook`。
+- 英语、德语支持各自独立选择朗读方式：`自动选择` / `Kokoro` / `Windows 本地语音` / `外部生成器` / `关闭`。用户自录音保存在 `recordings/`，可重建的合成音频保存在 `cache/audio/`；清理缓存不会删除自录音。
+- 若需手工配置外部音频命令或离线词典/翻译，参考 [外部音频生成器教程](docs/advanced/外部音频生成器下载与导入教程.md)、[语音安装指南](docs/advanced/语音安装指南.md)、[离线词典安装指南](docs/advanced/离线词典安装指南.md)、[离线翻译安装指南](docs/advanced/离线翻译安装指南.md) 与 [批量制作词包指南](docs/advanced/批量制作词包指南.md)。
 
 ## 测试与打包
 
 ```powershell
 .\.venv\Scripts\python.exe -E -s -B -X utf8 -m pytest -q -p no:cacheprovider
 .\build_portable.bat --check
-.\build_portable.bat --desktop
+.\build_portable.bat --release
 ```
 
-测试使用临时档案，不依赖已安装的语音程序。构建要求与运行源码不同，需匹配 [构建说明](packaging/README.md) 中核过的解释器及运行组件。只分发重新构建的空白 ZIP。第三方声明见 [NOTICE](NOTICE)。
-
-## 词书与可选组件
-
-英语词根随 `.vbook` 导入，保存在各档案的 `roots.db`，备份档案时一并保存。词根资料不改变原有复习排期。导入整册前先结束未交卷的题目并备份。未安装词根资料时正常学习。
-
-首次装每册官方默写词书前，先在「录入新词 → 批量导入」新建对应的主动默写册；更新原册时核对匹配的书名和版号。详见[首次导入](docs/从零安装.md#4-装第一本书再装其余八本)。
-
-| 用途 | 源码版位置和操作 |
-|---|---|
-| [Kokoro 朗读](docs/语音安装指南.md) | 在项目根下单独建 `speech`，保留项目 `.venv`。用 `data/audio.json` 连接。 |
-| [离线词典](docs/离线词典安装指南.md) | 由界面按档案导入。转换 WikDict 时用 `.\.venv\Scripts\python.exe`。 |
-| [离线短语翻译](docs/离线翻译安装指南.md) | 退出后将可选依赖装入项目 `.venv`，模型放在 `data/models`。再次 `uv sync` 可能移除未锁定的可选包；重新验收导入和翻译结果。 |
-
-不要共享已使用过的安装目录。模型、引擎和本机命令配置需在新环境重新安装。部署到另一台电脑时，按升级指南迁移个人档案。
+测试使用临时隔离目录，不依赖已安装的语音模型。打包要求与运行源码不同，详见 [构建说明](packaging/README.md)；构建安装包需本机安装 Inno Setup 6。公开发行包不含 GPL 语音依赖或模型，第三方声明见 [NOTICE](NOTICE) 与 [THIRD_PARTY.md](packaging/THIRD_PARTY.md)。

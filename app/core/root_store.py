@@ -194,7 +194,8 @@ class RootStore:
             p.entry_roots = [e for e in p.entry_roots if e.sense_uid in accepted]
             p.false_friends = [f for f in p.false_friends if not f.target_sense_uid or f.target_sense_uid in accepted]
             p.cognates = [v for v in p.cognates if (v.sense_uid_a if v.lang_a == p.lang else v.sense_uid_b) in accepted]
-        conn.execute('ATTACH DATABASE ? AS etym', (self.path.resolve().as_uri(),))
+        if not any(row[1] == 'etym' for row in conn.execute('PRAGMA database_list')):
+            conn.execute('ATTACH DATABASE ? AS etym', (self.path.resolve().as_uri(),))
         self._write(conn, p)
 
     @staticmethod

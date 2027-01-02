@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import logging
+import os
 import secrets
 import sqlite3
+import sys
+import threading
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, Query
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -17,12 +21,13 @@ from app.audio.manager import AudioManager
 from app.core.database import DatabaseManager
 from app.core.importer import build_ai_batch_prompt
 from app.api.catalog import register_catalog
+from app.api.components import register_components
 from app.api.placement import register_placement
 from app.core.models import AppSettings, EntrySource, EntryType, QuoteCategoryFilter, StudyFilter, StudyMode
 from app.core.quotes import load_quotes, pick_random_quote
 from app.core.scheduler import FSRSEngine, format_interval_human
 from app.core.progression import prior_state
-from app.core.practice import Practice, PracticeRequest, PracticeAction, PracticeRef
+from app.core.practice import Practice, PracticeRequest, PracticeAction, PracticeAudioReq, PracticeRef
 from app.core.session import SessionManager
 from app.core.training import recent_recall
 from app.core.learning_audit import audit_database, format_report
@@ -143,12 +148,26 @@ class AudioPrepareReq(BaseModel):
     lang: str
     text: str
     kind: str = "sentence"
+    local_only: bool = False
+
+
+class AudioDownloadReq(BaseModel):
+    lang: str
+
+
+class AudioCacheClearReq(BaseModel):
+    keep_human: bool = True
+
+
+class BookPrewarmReq(BaseModel):
+    book_id: str
 
 
 class AudioCardCueReq(BaseModel):
     card_id: str
     context_id: str | None = None
     target: str = "word"  # "word" | "sentence"
+    form_index: int | None = Field(default=None, ge=0, strict=True)
 
 
 class ImportPromptReq(BaseModel):
@@ -356,15 +375,47 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
     # Study Session Flow
     # ------------------------------------------------------------------
 
+    # Latest request wins even if older forecasts finish out of order. No database
+    # queries or model work run under this lock on the foreground path.
+    forecast_lock = threading.Lock()
+    forecast_id = None
+
+    def forecast_speech(ticket, result, active_lang, study_filter):
+        try:
+            if ticket is not forecast_id or not audio.capabilities()['kokoro']:
+                return
+            settings = database.get_settings()
+            if settings.audio_engine_for(active_lang) not in ('auto', 'kokoro'):
+                return
+            warm = []
+            if result.get('status') == 'item' and audio.is_model_installed(active_lang):
+                warm = sessions.audio_lookahead(result, settings, study_filter)
+            with app.state.profiles.lock:
+                if not app.state.is_current():
+                    return
+                with forecast_lock:
+                    if ticket is forecast_id:
+                        # An empty window clears only session work, not book imports.
+                        audio.prefetch_queue_items(warm, settings)
+        except Exception as exc:
+            # Optional audio must not drop an issued question or log its answers.
+            logging.getLogger(__name__).warning('Audio prefetch skipped: %s', type(exc).__name__)
+
     @app.get("/api/session/next")
     def session_next(
+        background_tasks: BackgroundTasks,
         lang: str | None = None,
         langs: str | None = None,
         force_cooldown_bypass: bool = False,
         study_filter: StudyFilter = 'all',
     ) -> dict[str, Any]:
+        nonlocal forecast_id
+        with forecast_lock:
+            forecast_id = ticket = object()
         active_lang = _pick_single_lang(lang, langs)
-        return sessions.next_item(lang=active_lang, force_cooldown_bypass=force_cooldown_bypass, study_filter=study_filter)
+        res = sessions.next_item(lang=active_lang, force_cooldown_bypass=force_cooldown_bypass, study_filter=study_filter)
+        background_tasks.add_task(forecast_speech, ticket, res, active_lang, study_filter)
+        return res
 
     @app.post("/api/session/stage0/complete")
     def stage0_complete(req: Stage0CompleteReq) -> dict[str, Any]:
@@ -710,10 +761,11 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    register_catalog(app, database)
+    register_catalog(app, database, audio)
+    register_components(app, database, audio)
 
     # ------------------------------------------------------------------
-    # Settings, stats, backup and local audio
+    # Settings, Stats, Backup & Phase 2 Audio Stub
     # ------------------------------------------------------------------
 
     @app.get("/api/settings")
@@ -722,11 +774,15 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
 
     @app.put("/api/settings")
     def update_settings(new_settings: AppSettings) -> dict[str, Any]:
+        nonlocal forecast_id
         if new_settings.current_lang and not registry.has(new_settings.current_lang):
             raise HTTPException(status_code=400, detail=f"未安装该语种插件：{new_settings.current_lang}")
         # Only the dedicated cover action may change the pin. In-flight general
         # settings requests (theme, language, sound, etc.) must not overwrite it.
         database.save_setting_values(new_settings.model_dump(exclude={'pinned_quote_id'}))
+        with forecast_lock:
+            forecast_id = None
+            audio.cancel_pending()
         return database.get_settings().model_dump()
 
     @app.get("/api/stats/summary")
@@ -762,31 +818,61 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
     def export_backup() -> dict[str, Any]:
         return database.export_user_backup()
 
-    @app.post("/api/audio/prepare")
-    def audio_prepare(req: AudioPrepareReq) -> dict[str, Any]:
+    def prepare_speech(
+        lang: str,
+        text: str,
+        kind: str,
+        *,
+        local_only: bool = False,
+        allow_system_fallback: bool = False,
+    ) -> dict[str, Any]:
         try:
-            res = audio.prepare_audio(
-                lang=req.lang,
-                text=req.text,
-                kind=req.kind if req.kind in ("word", "sentence") else "sentence",
-            )
+            settings = database.get_settings()
+            if local_only:
+                # Scrolling through the index must not send the visible vocabulary online.
+                settings = settings.model_copy(update={'wikimedia_enabled': False})
+            try:
+                res = audio.prepare_audio(
+                    lang=lang,
+                    text=text,
+                    kind=kind,
+                    settings=settings,
+                    allow_system_fallback=allow_system_fallback,
+                )
+            except TypeError:
+                # Backward compatibility for simple test doubles without allow_system_fallback.
+                res = audio.prepare_audio(lang=lang, text=text, kind=kind, settings=settings)
+            if res.get("source") == "system":
+                return res
             res["url"] = f"/api/audio/stream/{res['lang']}/{res['filename']}?t={token}"
             return res
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail='朗读请求无效') from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail='本地语音合成失败，请检查语音组件与模型') from exc
 
-    register_placement(app, sessions, lambda lang, word: audio_prepare(
-        AudioPrepareReq(lang=lang, text=word, kind='word')))
+    @app.post("/api/audio/prepare")
+    def audio_prepare(req: AudioPrepareReq) -> dict[str, Any]:
+        return prepare_speech(
+            req.lang,
+            req.text,
+            req.kind if req.kind in ('word', 'sentence') else 'sentence',
+            local_only=req.local_only,
+            allow_system_fallback=not req.local_only,
+        )
+
+    register_placement(app, sessions, lambda lang, word: prepare_speech(
+        lang, word, 'word', allow_system_fallback=True))
 
     @app.post('/api/practice/audio')
-    def practice_audio(req: PracticeRef):
+    def practice_audio(req: PracticeAudioReq):
         try:
             lang, word = practice.audio_target(req)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        return audio_prepare(AudioPrepareReq(lang=lang, text=word, kind='word'))
+        return prepare_speech(lang, word, 'word', allow_system_fallback=True)
 
     @app.post("/api/audio/card-cue")
     def audio_card_cue(req: AudioCardCueReq) -> dict[str, Any]:
@@ -797,7 +883,15 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
         entry = database.get_entry(card.entry_source, card.entry_id)
         if entry is None:
             raise HTTPException(status_code=404, detail="词条不存在")
-        if req.target == "sentence" and req.context_id:
+        if req.form_index is not None:
+            if card.card_type != 'form_drill' or req.target != 'word':
+                raise HTTPException(400, '当前题目不支持按词形听音')
+            try:
+                text = registry.get(entry.lang).form_drill_speech(entry, req.form_index)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+            kind = 'word'
+        elif req.target == "sentence" and req.context_id:
             ctx = next((c for c in entry.contexts if c.id == req.context_id), None)
             from app.core import holdouts
             if req.context_id.startswith(holdouts.PREFIX):
@@ -815,17 +909,17 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
         else:
             text = entry.headword
             kind = "word"
-        return audio_prepare(AudioPrepareReq(lang=entry.lang, text=text, kind=kind))
+        return prepare_speech(entry.lang, text, kind, allow_system_fallback=True)
 
     @app.get("/api/audio/stream/{lang}/{filename}")
     def audio_stream(lang: str, filename: str, request: Request) -> Response:
         """Serve cached audio with RFC 9110 HTTP Range support for WebView2 seeking/replay."""
         try:
             path, media_type = audio.resolve_cache_file(lang, filename)
-            data = path.read_bytes()
-        except (ValueError, OSError, RuntimeError) as exc:
-            raise HTTPException(status_code=404, detail="音频文件不可用") from exc
+        except (ValueError, FileNotFoundError) as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
 
+        data = path.read_bytes()
         total = len(data)
         range_header = request.headers.get("range")
         if range_header and range_header.startswith("bytes="):
@@ -898,6 +992,10 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
     def audio_status() -> dict[str, Any]:
         return audio.get_status()
 
+    @app.post("/api/audio/cache/clear")
+    def audio_cache_clear(req: AudioCacheClearReq) -> dict[str, Any]:
+        return audio.clear_cache(keep_human=req.keep_human)
+
     @app.get("/api/maintenance/storage")
     def maintenance_storage() -> dict[str, Any]:
         return storage_status(database)
@@ -918,13 +1016,81 @@ def _profile_app(db,session_token,frontend_dir,audio_manager) -> FastAPI:
         except (RuntimeError, sqlite3.Error, OSError) as exc:
             raise HTTPException(status_code=409, detail=f"整理数据库失败：{exc}") from exc
 
-    @app.get('/api/audio/guide')
-    def audio_guide() -> dict[str, str]:
-        guide = fe_dir.parent / 'docs' / '外部音频生成器下载与导入教程.md'
+    @app.post("/api/audio/breaker/reset")
+    def audio_breaker_reset() -> dict[str, Any]:
+        return {"ok": True, "circuit_breaker": audio.reset_circuit_breaker()}
+
+    @app.post("/api/audio/models/download")
+    def audio_download_model(req: AudioDownloadReq) -> dict[str, Any]:
+        settings = database.get_settings()
         try:
-            return {'text': guide.read_text(encoding='utf-8')}
-        except (OSError, UnicodeError) as exc:
-            raise HTTPException(404, '本地教程缺失，请检查 docs 目录') from exc
+            prof = registry.get(req.lang).audio_profile()
+            vid = str(prof["kokoro_voice"])
+            audio.download_voice_model(req.lang, proxy_url=settings.proxy_url)
+            return {"ok": True, "voice_id": vid, "status": audio.get_status()}
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/audio/prewarm/books")
+    def audio_prewarm_books(lang: str | None = None) -> dict[str, Any]:
+        from app.core import catalog as cat_mod
+        active_lang = _pick_single_lang(lang, None)
+        settings = database.get_settings()
+        books = database.book_catalog(active_lang).get("books", [])
+        items = []
+        for b in books:
+            try:
+                _meta, entries = cat_mod.export_data(database, b["id"])
+                words = [str(e.get("headword") or "") for e in entries]
+            except (ValueError, KeyError, sqlite3.Error):
+                continue
+            est = audio.estimate_book_audio(active_lang, words, settings)
+            items.append({
+                "id": b["id"],
+                "title": b["title"],
+                "lang": active_lang,
+                "study_mode": b.get("study_mode", "recall"),
+                **est,
+            })
+        return {"lang": active_lang, "books": items, "job": audio.get_book_prewarm_status()}
+
+    @app.post("/api/audio/prewarm/start")
+    def audio_prewarm_start(req: BookPrewarmReq) -> dict[str, Any]:
+        from app.core import catalog as cat_mod
+        settings = database.get_settings()
+        try:
+            meta, entries = cat_mod.export_data(database, req.book_id)
+            words = [str(e.get("headword") or "") for e in entries]
+            job = audio.start_book_prewarm(req.book_id, meta["title"], meta["lang"], words, settings)
+            return {"ok": True, "job": job}
+        except (ValueError, RuntimeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/audio/prewarm/pause")
+    def audio_prewarm_pause() -> dict[str, Any]:
+        return {"ok": True, "job": audio.pause_book_prewarm()}
+
+    @app.post("/api/audio/prewarm/resume")
+    def audio_prewarm_resume() -> dict[str, Any]:
+        return {"ok": True, "job": audio.resume_book_prewarm()}
+
+    @app.post("/api/audio/prewarm/cancel")
+    def audio_prewarm_cancel() -> dict[str, Any]:
+        return {"ok": True, "job": audio.cancel_book_prewarm()}
+
+    @app.get("/api/audio/prewarm/status")
+    def audio_prewarm_status() -> dict[str, Any]:
+        return {"job": audio.get_book_prewarm_status()}
+
+    @app.post("/api/system/open-speech-settings")
+    def open_speech_settings() -> dict[str, Any]:
+        if sys.platform != "win32":
+            raise HTTPException(status_code=400, detail="请在系统设置中管理本地语音包。")
+        try:
+            os.startfile("ms-settings:speech")  # type: ignore[attr-defined]
+            return {"ok": True}
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail="无法打开 Windows 语音设置，请手动前往「设置 → 时间和语言 → 语音」。") from exc
 
     # ------------------------------------------------------------------
     # Frontend entry + static assets (injects random startup token safely)

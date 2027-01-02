@@ -130,12 +130,33 @@ def _editable(c,eid,source='custom'):
 
 
 def revise_entry(db,eid,patch):
-    allowed = {'ipa','gloss_zh','gloss_l2','etymology_note','morphology','cognates'}
+    allowed = {'ipa','gloss_zh','gloss_l2','etymology_note','morphology','cognates','bridge_edits'}
     if not patch or patch.keys()-allowed:
         raise ValueError('不允许修改词条身份或未支持的字段')
     with db.study_transaction() as c, db.relations.preserving_clean(c):
         uid = _editable(c,eid)
         entry = db.get_entry('custom',eid)
+        patch = dict(patch)
+        if 'bridge_edits' in patch:
+            edits = patch.pop('bridge_edits')
+            extra = entry.model_dump()['extra_fields']
+            readings = extra.get('usages', [])
+            by_id = {u['id']: u for u in readings}
+            field = 'gloss_en' if extra.get('bridge_lang') == 'en' else 'gloss_zh'
+            if not readings:
+                by_id[''] = extra
+            if (not isinstance(edits, dict) or not edits or edits.keys() - by_id.keys()
+                    or any(not isinstance(v, str) or not v.strip() for v in edits.values())):
+                raise ValueError('请核对用法并填写对应释义')
+            for key, value in edits.items():
+                by_id[key][field] = value.strip()
+            summary = '；'.join(u[field] for u in by_id.values())
+            if field == 'gloss_zh':
+                patch[field] = summary
+            else:
+                extra[field] = summary
+            if readings or field == 'gloss_en':
+                patch['extra_fields'] = extra
         updated = type(entry).model_validate({**entry.model_dump(),**patch},strict=True)
         if not usages.bridge_gloss(updated):
             raise ValueError('桥接释义不能为空')
@@ -144,6 +165,10 @@ def revise_entry(db,eid,patch):
             raise ValueError('认读册中的词条必须保留中文释义')
         usages.validate(updated.model_dump())
         for key,value in patch.items():
+            if key == 'extra_fields':
+                c.execute("UPDATE sense_index SET payload=json_set(payload,'$.extra_fields',json(?)) WHERE sense_uid=?",
+                          (_json(value), uid))
+                continue
             if key in ('morphology','cognates'):
                 key, value = key+'_json',_json(value)
             c.execute(f'UPDATE custom_entries SET {key}=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',(value,eid))

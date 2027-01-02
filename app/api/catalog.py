@@ -9,7 +9,7 @@ import re
 import sqlite3
 from contextlib import contextmanager, nullcontext
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
 from app.core.catalog import entry_gloss
@@ -45,6 +45,25 @@ class DictionaryReq(BaseModel):
     version: str
     license_text: str
     raw_text: str
+
+
+class BatchVbookItem(BaseModel):
+    filename: str = ''
+    data: str
+
+
+class BatchWordbooksReq(BaseModel):
+    official_uids: list[str] = []
+    vbooks: list[BatchVbookItem] = []
+    fingerprint: str = ''
+    skip_stage0: bool = False
+    initial_enabled: bool | None = None
+
+
+class UpgradeRollbackReq(BaseModel):
+    name: str
+    kind: str = 'longterm'
+    dismiss: bool = False
 
 
 def _language(code: str):
@@ -88,6 +107,8 @@ def _input(req: ImportPreviewReq) -> dict:
         if len(data) > MAX_BOOK_BYTES:
             raise HTTPException(413, '词书包过大')
         decoded = decode_book_package(data)
+        from app.core import book_upgrade
+        book_upgrade.verify_external_official_authenticity(data, decoded[0])
         if not decoded[2] and decoded[3] is None:
             decoded = decoded[:2]
         if decoded[0]['lang'] != req.default_lang:
@@ -95,12 +116,27 @@ def _input(req: ImportPreviewReq) -> dict:
     else:
         _limit_text(req.raw_text, MAX_BOOK_BYTES)
     book_id = req.book_id
-    if req.prefer_package_target and decoded and decoded[0].get('study_mode') == 'recognition':
+    if req.prefer_package_target and decoded and not (len(decoded) > 3 and decoded[3] and not decoded[1] and not decoded[2]):
         book_id = None
     return dict(raw_text=req.raw_text, default_lang=req.default_lang, book_id=book_id,
                 domain=req.domain, level=req.level, decoded=decoded,
                 **({'prefer_package_target': True} if req.prefer_package_target else {}),
                 **({'revise_fields': True} if req.revise_fields else {}))
+
+
+def _batch_packages(req: BatchWordbooksReq) -> list[dict]:
+    packages: list[dict] = [{'official_uid': uid} for uid in req.official_uids]
+    for item in req.vbooks:
+        if len(item.data) > 4 * ((MAX_BOOK_BYTES + 2) // 3):
+            raise HTTPException(413, '词书包过大')
+        try:
+            raw = base64.b64decode(item.data, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError('词书包 Base64 编码无效') from exc
+        if len(raw) > MAX_BOOK_BYTES:
+            raise HTTPException(413, '词书包过大')
+        packages.append({'filename': item.filename, 'data': raw})
+    return packages
 
 
 def _filename(title: str, extension: str) -> str:
@@ -133,7 +169,7 @@ def _completion_prompt(meta: dict, entries: list[dict]) -> dict:
     return {'prompt': prompt, 'count': len(lines)}
 
 
-def register_catalog(app: FastAPI, database) -> None:
+def register_catalog(app: FastAPI, database, audio) -> None:
     from app.core import catalog
 
     @app.post('/api/import/preview')
@@ -147,7 +183,8 @@ def register_catalog(app: FastAPI, database) -> None:
             result = catalog.commit(database, **_input(req), selections=req.selections,
                                     fingerprint=req.fingerprint, skip_duplicates=req.skip_duplicates,
                                     skip_stage0=req.skip_stage0)
-        result.pop('_words', None)
+        result.pop('_words', [])
+        # Stage 3: never trigger bulk 8,192-word auto-prewarm on wordbook import.
         result['audio_queued'] = 0
         return result
 
@@ -164,6 +201,11 @@ def register_catalog(app: FastAPI, database) -> None:
                 groups = store.export_book(book_id,local=True) if store and not recognition else []
                 if store and not recognition:
                     meta = {**meta, **store.source_metadata(book_id)}
+                # A re-encoded copy may include local edits. It cannot claim the
+                # signed-off catalog digest or overwrite the official edition.
+                from app.core import wordbook_catalog
+                if meta['book_uid'] in wordbook_catalog.catalog_by_uid():
+                    meta['book_uid'] = f'local:{book_id}'
                 roots = getattr(database, 'roots', None)
                 if roots is not None:
                     roots = roots.export_package(meta['lang'], entries=entries, book_uid=meta['book_uid'])
@@ -201,3 +243,99 @@ def register_catalog(app: FastAPI, database) -> None:
         _language(lang)
         with _errors(writing=True):
             return {'ok': True, 'removed': catalog.extensions(database).remove(lang, name)}
+
+    @app.post('/api/dictionaries/wikdict')
+    async def install_wikdict_dictionary(
+        request: Request,
+        name: str = '',
+        version: str = '',
+        license_text: str = '',
+    ):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory(prefix='engel-wd-') as tmp:
+            dest = Path(tmp) / 'de-zh.sqlite3'
+            total = 0
+            with dest.open('wb') as out:
+                async for chunk in request.stream():
+                    total += len(chunk)
+                    if total > _MAX_DICTIONARY_BYTES:
+                        raise HTTPException(413, f'文件超过 {_MAX_DICTIONARY_BYTES // (1024 * 1024)} MiB 限制')
+                    out.write(chunk)
+            with _errors(writing=True):
+                result = catalog.extensions(database).install_wikdict_sqlite(
+                    dest, name=name, version=version, license_text=license_text
+                )
+                return {'count': result['count'], 'skipped': result['skipped'], 'name': result['name'],
+                        'version': result['version'], 'license_text': result['license_text']}
+
+    @app.get('/api/wordbooks/official')
+    def official_wordbooks():
+        from app.core import book_upgrade, wordbook_catalog
+        with _errors():
+            status = wordbook_catalog.inspect_official_status(database)
+            status['pending_upgrade'] = book_upgrade.pending_upgrade_state(database)
+            return status
+
+    @app.post('/api/wordbooks/batch/preview')
+    def wordbooks_batch_preview(req: BatchWordbooksReq):
+        from app.core import book_upgrade
+        with _errors():
+            return book_upgrade.preview_batch(database, _batch_packages(req))
+
+    @app.post('/api/wordbooks/batch/apply')
+    def wordbooks_batch_apply(req: BatchWordbooksReq, request: Request):
+        from app.core import book_upgrade
+        guard = getattr(request.app.state, 'upgrade_guard', None)
+        with _errors():
+            return book_upgrade.apply_batch(
+                database,
+                _batch_packages(req),
+                fingerprint=req.fingerprint,
+                skip_stage0=req.skip_stage0,
+                initial_enabled=req.initial_enabled,
+                upgrade_guard=guard,
+            )
+
+    @app.post('/api/wordbooks/batch/start')
+    def wordbooks_batch_start(req: BatchWordbooksReq, request: Request):
+        from app.core import book_upgrade
+        guard = getattr(request.app.state, 'background_upgrade_guard', None)
+        with _errors():
+            return book_upgrade.start_batch_job(
+                database,
+                _batch_packages(req),
+                fingerprint=req.fingerprint,
+                skip_stage0=req.skip_stage0,
+                initial_enabled=req.initial_enabled,
+                upgrade_guard=guard,
+            )
+
+    @app.get('/api/wordbooks/batch/status')
+    def wordbooks_batch_status():
+        from app.core import book_upgrade
+        return book_upgrade.get_batch_job(database)
+
+    @app.post('/api/wordbooks/upgrade/rollback')
+    def wordbooks_upgrade_rollback(req: UpgradeRollbackReq, request: Request):
+        from pathlib import Path
+        from app.core import book_upgrade
+        profiles = getattr(request.app.state, 'profiles', None)
+        if profiles is None:
+            raise HTTPException(400, '当前环境不支持档案回退')
+        with _errors(writing=True):
+            state = book_upgrade.pending_upgrade_state(database)
+            if not state or not state.get('backup_exists'):
+                raise ValueError('未找到可用的升级前备份快照')
+            backup = Path(state['backup_path'])
+            with backup.open('rb') as handle:
+                restored = profiles.create(req.name, req.kind, handle)
+            if req.dismiss:
+                book_upgrade.dismiss_upgrade_marker(database)
+            return {'ok': True, 'profile': restored}
+
+    @app.post('/api/wordbooks/upgrade/dismiss')
+    def wordbooks_upgrade_dismiss():
+        from app.core import book_upgrade
+        with _errors(writing=True):
+            return {'ok': True, 'dismissed': book_upgrade.dismiss_upgrade_marker(database)}

@@ -7,6 +7,25 @@ import uuid
 from collections import defaultdict
 
 LEVELS = ('A1', 'A2', 'B1', 'B2', 'C1', 'C2', '?')
+
+
+def _book_origin(conn, book, official):
+    from app.core.wordbook_catalog import source_uids
+    if book['kind'] == 'personal':
+        return 'personal'
+    if book['kind'] != 'custom' or book['id'] == f"placement_gaps_{book['lang']}":
+        return 'system'
+    uid = book['portable_uid']
+    if not uid:
+        sources = source_uids(conn, book['id'])
+        if not sources:
+            return 'custom'
+        if len(sources) > 1:
+            return 'mixed'
+        uid = next(iter(sources))
+    return 'official' if uid in official else 'external'
+
+
 # An empty level filter includes ungraded entries too. Use EXISTS, not a join:
 # membership in two enabled books must not double the number of scheduled cards.
 ENABLED = """b.enabled=1 AND b.uninstalled=0 AND (b.level='' OR b.level=m.level)"""
@@ -70,6 +89,42 @@ class BookStore:
                 ((f"personal_{r['lang']}", r['id'], self._level(r['cefr_level']))
                  for r in conn.execute('SELECT id,lang,cefr_level FROM custom_entries') if registry.has(r['lang'])))
             conn.execute("INSERT INTO schema_meta VALUES('books_initialized','1')")
+        self.migrate_book_identities(conn)
+
+    @staticmethod
+    def migrate_book_identities(conn):
+        """Conservatively bind portable_uid on legacy single-source custom books only."""
+        conn.execute("UPDATE books SET portable_uid=NULL WHERE kind='personal' AND portable_uid IS NOT NULL")
+        rows = conn.execute(
+            "SELECT id, lang FROM books WHERE kind='custom' AND uninstalled=0 AND portable_uid IS NULL"
+        ).fetchall()
+        for row in rows:
+            book_id, lang = row['id'], row['lang']
+            uids = set()
+            meta_row = conn.execute('SELECT payload FROM book_meta WHERE book_id=?', (book_id,)).fetchone()
+            if meta_row and meta_row[0]:
+                course_uid = json.loads(meta_row[0]).get('course_source_uid')
+                if isinstance(course_uid, str) and course_uid.strip():
+                    uids.add(course_uid.strip())
+            for (batch_uid,) in conn.execute(
+                """SELECT DISTINCT json_extract(payload,'$.metadata.book_uid')
+                   FROM import_batches WHERE json_extract(payload,'$.book_id')=?""",
+                (book_id,),
+            ):
+                if isinstance(batch_uid, str) and batch_uid.strip():
+                    uids.add(batch_uid.strip())
+            if len(uids) != 1:
+                continue
+            uid = next(iter(uids))
+            if conn.execute(
+                'SELECT 1 FROM books WHERE lang=? AND portable_uid=? AND id!=?',
+                (lang, uid, book_id),
+            ).fetchone():
+                continue
+            conn.execute(
+                'UPDATE books SET portable_uid=? WHERE id=? AND portable_uid IS NULL',
+                (uid, book_id),
+            )
 
     @staticmethod
     def _level(value):
@@ -77,6 +132,8 @@ class BookStore:
         return value if value in LEVELS else '?'
 
     def book_catalog(self, lang):
+        from app.core.wordbook_catalog import catalog_by_uid
+        official = catalog_by_uid()
         with self._connect_user() as conn:
             rows = conn.execute('''SELECT b.*, count(m.entry_id) AS total,
                     count(CASE WHEN b.level='' OR b.level=m.level THEN m.entry_id END) AS selected,
@@ -88,14 +145,20 @@ class BookStore:
                     AND c.card_type=CASE b.study_mode WHEN 'recognition' THEN 'recognition' ELSE 'concept_recall' END
                 WHERE b.lang=? AND b.uninstalled=0 GROUP BY b.id ORDER BY b.rowid''', (lang,))
             books = [dict(row) for row in rows]
+            for book in books:
+                book['origin'] = _book_origin(conn, book, official)
+                book['can_capture'] = book['origin'] in ('personal', 'custom')
         return {'books': books, 'sample': None}
 
     @staticmethod
-    def target_book(conn, lang, book_id=None):
+    def target_book(conn, lang, book_id=None, *, capture=False):
         target = book_id or f'personal_{lang}'
-        if not conn.execute("SELECT 1 FROM books WHERE id=? AND lang=? AND uninstalled=0 AND kind IN ('personal','custom')",
-                            (target, lang)).fetchone():
+        book = conn.execute("SELECT * FROM books WHERE id=? AND lang=? AND uninstalled=0 AND kind IN ('personal','custom')",
+                            (target, lang)).fetchone()
+        if not book:
             raise ValueError('请选择当前语种的个人词本或自建词书')
+        if capture and _book_origin(conn, book, ()) not in ('personal', 'custom'):
+            raise ValueError('这本词书不接受新增词条，请选择个人词本或自建词书')
         return target
 
     @staticmethod
@@ -139,7 +202,7 @@ class BookStore:
             entry = self.get_entry(source, entry_id)
             if not entry:
                 raise ValueError('词条不存在')
-            self.target_book(conn, entry.lang, book_id)
+            self.target_book(conn, entry.lang, book_id, capture=include)
             if include:
                 mode = self.book_mode(conn, book_id)
                 if mode == 'recognition' and not entry.gloss_zh.strip():
@@ -269,13 +332,13 @@ class BookStore:
             self.relations.attach(conn)
             conn.execute('BEGIN IMMEDIATE')
             with self.relations.preserving_clean(conn):
-                target = self.target_book(conn,lang,book_id)
+                target = self.target_book(conn,lang,book_id,capture=True)
                 mode = self.book_mode(conn, target)
                 key = _normalized(payload['headword'])
                 matches = catalog._local(self, conn, lang, [key])[key]
                 match = catalog._match(conn, payload, matches)
                 if not match:
-                    entry,card = self.create_custom_entry(payload,skip_stage0,book_id=target,connection=conn)
+                    entry,card = self._create_book_entry(conn, target, payload, skip_stage0, allow_pending=False)
                     self.relations.refresh(conn,[entry.sense_uid])
                     return entry,card,False
                 source,eid = match['entry_source'],match['id']

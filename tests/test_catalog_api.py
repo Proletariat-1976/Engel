@@ -22,7 +22,7 @@ ENTRY = dict(lang='en', headword='ink', sense_uid='en:ink', gloss_zh='墨水', p
 @pytest.fixture
 def api(tmp_path, monkeypatch):
     app = FastAPI()
-    database = object()
+    database = SimpleNamespace(get_settings=Mock(return_value=object()))
     extensions = Extensions(tmp_path / 'dictionary.db')
     catalog = SimpleNamespace(
         preview=Mock(return_value={'fingerprint': 'fp'}),
@@ -31,17 +31,21 @@ def api(tmp_path, monkeypatch):
         extensions=Mock(return_value=extensions),
     )
     monkeypatch.setattr(core, 'catalog', catalog, raising=False)
-    routes.register_catalog(app, database)
+    audio = SimpleNamespace(prewarm_words=Mock(return_value=1))
+    routes.register_catalog(app, database, audio)
     with TestClient(app) as client:
-        yield SimpleNamespace(client=client, db=database, catalog=catalog)
+        yield SimpleNamespace(client=client, db=database, catalog=catalog, audio=audio)
 
 
-def test_compatible_text_import_and_no_audio_jobs(api):
+def test_compatible_text_import_and_nonfatal_audio(api):
     payload = dict(default_lang='en', raw_text='ink | 墨水')
     assert api.client.post('/api/import/preview', json=payload).json() == {'fingerprint': 'fp'}
     api.catalog.preview.assert_called_once_with(api.db, **payload, book_id=None, domain='', level='', decoded=None)
+    api.audio.prewarm_words.assert_not_called()
     response = api.client.post('/api/import/commit', json=payload).raise_for_status().json()
+    # Stage 3: wordbook import never triggers automatic bulk audio prewarm.
     assert response == {'imported_count': 1, 'audio_queued': 0}
+    api.audio.prewarm_words.assert_not_called()
 
 
 def test_export_and_reimport_selection(api):
@@ -72,13 +76,15 @@ def test_reject_invalid_input_before_catalog(api, operation, monkeypatch):
         assert api.client.post(url, json=data).status_code == 413
     api.catalog.preview.assert_not_called()
     api.catalog.commit.assert_not_called()
+    api.audio.prewarm_words.assert_not_called()
 
 
-def test_write_failure_reports_rollback(api):
+def test_write_failure_does_not_trigger_audio(api):
     for error in (ValueError('预览已失效'), sqlite3.IntegrityError('constraint')):
         api.catalog.commit.side_effect = error
         response = api.client.post('/api/import/commit', json={'raw_text': 'der Tisch | 桌子'})
         assert response.status_code == 400 and '回滚' in response.json()['detail']
+    api.audio.prewarm_words.assert_not_called()
 
 
 def test_completion_contains_only_incomplete_senses_and_no_personal_fields(api):

@@ -188,10 +188,10 @@ class GermanPlugin(LanguagePlugin):
             ],
         )
 
-    def form_drill_speech(self, entry: EntryItem) -> str:
+    def _form_drill_readings(self, entry: EntryItem) -> tuple[str, list[str]]:
         infinitive = entry.morphology.get('infinitive') or entry.headword
         _, fields = self._get_form_drill_fields(entry)
-        return ', '.join([infinitive, *(field['expected'] for field in fields)]) + '.'
+        return infinitive, [field['expected'] for field in fields]
 
     def build_stage0_preview(
         self, entry: EntryItem, root_entry: EntryItem | None = None

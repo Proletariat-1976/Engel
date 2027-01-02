@@ -290,7 +290,7 @@ export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoS
           <div class="stage-footer-left">
             ${bare && item.lengths?.length?'<button type="button" class="text-btn" data-length>看词长</button>':''}
             <button type="button" class="text-btn" data-hint>字母提示 <kbd>F1</kbd></button>
-            <button type="button" class="text-btn" data-listen title="播放目标词读音（F2 / Alt+L / Alt+2）">听发音 <kbd>F2</kbd></button>
+            <button type="button" class="text-btn" data-listen title="${config.mode==='forms'?'听当前空的词形':'播放目标词读音'}（F2 / Alt+L / Alt+2）">${config.mode==='forms'?'听当前词形':'听发音'} <kbd>F2</kbd></button>
             <button type="button" class="text-btn" data-reveal hidden>直接揭晓</button></div>
           <button type="submit" class="btn btn-primary" title="空着按 Enter 揭晓，填完按 Enter 提交"><span>揭晓</span> <kbd>Enter</kbd></button>
         </div>
@@ -371,7 +371,7 @@ export async function practiceView({lang, bookId, rootId, exit, isCurrent, autoS
     q('[data-listen]').onclick=()=>{
       if (!isCurrent()) return;
       active.focus();
-      sound.speakPracticeCue(batch.round_id, index);
+      sound.speakPracticeCue(batch.round_id, index, config.mode==='forms' ? inputs.indexOf(active) : undefined);
     };
     reveal.onclick=()=>act('reveal');
     active.focus();

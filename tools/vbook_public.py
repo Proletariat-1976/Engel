@@ -1,4 +1,4 @@
-"""Offline authoring for Engel. Run python -m tools.vbook_tool --help from the checkout."""
+"""Offline authoring for Engel. Run python tools/vbook_public.py --help from the checkout."""
 from __future__ import annotations
 
 import argparse
@@ -26,7 +26,10 @@ def _read(path: Path):
 
 
 def _rows(source: Path):
-    for path in sorted((source / 'batches').glob('*.json')):
+    batches_dir = source / 'batches'
+    if not batches_dir.is_dir():
+        return
+    for path in sorted(batches_dir.glob('*.json')):
         rows = _read(path)
         if not isinstance(rows, list):
             raise ValueError(f'{path}: 分片顶层必须为数组')
@@ -54,11 +57,30 @@ def _check_entry(item: dict, meta: dict) -> None:
         raise ValueError(error)
 
 
-def _compile(source: Path) -> tuple[bytes, dict, list[dict]]:
+def _load_roots(source: Path, config: dict) -> dict | None:
+    has_inline = 'roots' in config
+    has_file = 'roots_file' in config
+    if has_inline and has_file:
+        raise ValueError('book.json 不能同时指定 roots 和 roots_file')
+    if has_inline:
+        return config.pop('roots')
+    if has_file:
+        name = config.pop('roots_file')
+        if not isinstance(name, str) or Path(name).name != name or '/' in name or '\\' in name or '..' in name:
+            raise ValueError('roots_file 必须是源目录内的纯文件名')
+        path = source / name
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(source.resolve()):
+            raise ValueError(f'找不到词根文件或路径异常：{name}')
+        return _read(path)
+    return None
+
+
+def _compile(source: Path) -> tuple[bytes, dict, list[dict], dict | None]:
     config = _read(source / 'book.json')
     if not isinstance(config, dict):
         raise ValueError('book.json 顶层必须为对象')
     clusters = config.pop('clusters', None)
+    roots = _load_roots(source, config)
     meta = exchange._metadata(config)
     if config != meta:
         raise ValueError(f'book.json 有不支持的字段：{sorted(config.keys() - meta.keys())}')
@@ -81,17 +103,17 @@ def _compile(source: Path) -> tuple[bytes, dict, list[dict]]:
         except (ValueError, TypeError, KeyError, AttributeError) as exc:
             raise ValueError(f'{location}: {exc}') from exc
         entries.append(item)
-    if not entries:
-        raise ValueError('batches/*.json 中没有义项')
-    data = exchange.encode_book(meta, entries, clusters)
-    if exchange.decode_book_full(data) != (meta, entries, clusters or []):
-        raise ValueError('词包回读与源稿不符，请检查关系组等字段')
-    return data, meta, entries
+    if not entries and roots is None:
+        raise ValueError('batches/*.json 中没有义项，且未提供词根包')
+    data = exchange.encode_book(meta, entries, clusters, roots=roots)
+    if exchange.decode_book_package(data) != (meta, entries, clusters or [], roots):
+        raise ValueError('词包回读与源稿不符，请检查关系组或词根字段')
+    return data, meta, entries, roots
 
 
 def _decode(path: Path):
     with path.open('rb') as handle:
-        return exchange.decode_book_full(handle.read(exchange.MAX_BOOK_BYTES + 1))
+        return exchange.decode_book_package(handle.read(exchange.MAX_BOOK_BYTES + 1))
 
 
 def _write_json(path: Path, value) -> None:
@@ -103,12 +125,16 @@ def _write_json(path: Path, value) -> None:
 def unpack(path: Path, out: Path, size: int) -> None:
     if size < 1:
         raise ValueError('分片大小必须为正整数')
-    meta, entries, clusters = _decode(path)
+    meta, entries, clusters, roots = _decode(path)
+    meta = dict(meta)
     if clusters:
         meta['clusters'] = clusters
     out.mkdir(parents=True, exist_ok=False)
     batches = out / 'batches'
     batches.mkdir()
+    if roots is not None:
+        _write_json(out / 'roots.json', roots)
+        meta['roots_file'] = 'roots.json'
     _write_json(out / 'book.json', meta)
     for i in range(0, len(entries), size):
         _write_json(batches / f'{i // size + 1:06}.json', entries[i:i + size])
@@ -147,17 +173,18 @@ def main(argv: list[str] | None = None) -> int:
             if args.command == 'build':
                 if args.out.suffix.lower() != '.vbook':
                     raise ValueError('输出文件名必须以 .vbook 结尾')
-                data, meta, entries = _compile(args.source)
+                data, meta, entries, roots = _compile(args.source)
                 args.out.parent.mkdir(parents=True, exist_ok=True)
                 with args.out.open('xb') as handle:
                     handle.write(data)
             elif args.path.is_dir():
-                _, meta, entries = _compile(args.path)
+                _, meta, entries, roots = _compile(args.path)
             else:
-                meta, entries, _ = _decode(args.path)
+                meta, entries, _, roots = _decode(args.path)
                 for item in entries:
                     _check_entry(item, meta)
-            print(f"{meta['title']} ({meta['lang']}): {len(entries)} 个义项")
+            root_note = f"，含词根 {len(roots['roots'])} 节点" if roots is not None else ''
+            print(f"{meta['title']} ({meta['lang']}): {len(entries)} 个义项{root_note}")
     except (ValueError, OSError, TypeError, KeyError, AttributeError, RecursionError) as exc:
         print(f'错误：{exc}', file=sys.stderr)
         return 1

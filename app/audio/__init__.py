@@ -1,1 +1,1 @@
-"""Local audio cache and optional, on-demand external speech command."""
+"""Optional offline synthesis, per-profile audio caches and study prefetching."""

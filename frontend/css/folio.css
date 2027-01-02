@@ -55,8 +55,7 @@ body:is([data-view=library],[data-view=roots]) .viewport {padding-block:1rem 2re
 .folio-library .text-btn,.folio-library .inline-select,.folio-library .book-note,.folio-library .entry-actions .text-btn {font-size:.95rem}
 .folio-library #lib-search {width:min(15rem,80vw)}
 .folio-library #lib-book,#lib-personal {max-width:min(15rem,70vw);text-overflow:ellipsis;white-space:nowrap;overflow:hidden}
-.folio-library .book-shelf {max-height:55vh;overflow:auto;padding:.8rem 0;border-block:1px solid var(--rule-strong)}
-.folio-library .book-shelf[hidden] {display:none}
+.folio-library .book-shelf {padding:.8rem 0;border-block:1px solid var(--rule-strong)}
 .folio-library .shelf-row {gap:.45rem 1.1rem}
 .shelf-row .shelf-title {display:flex;align-items:center;gap:.6rem;flex:1 1 14rem;overflow-wrap:anywhere;font-size:1.04rem}
 .shelf-row .book-fixed {font-size:.8rem;color:var(--sub);flex:none}
@@ -152,3 +151,6 @@ body:is([data-view=library],[data-view=roots]) .viewport {padding-block:1rem 2re
 .selection-note button:hover {background:var(--sub-alt)}
 .selection-note :is([data-root-id],[data-branch-preview]) {font-size:.9em;background:color-mix(in srgb,var(--pine) 8%,transparent);padding:0 .35em;border-radius:3px}
 .selection-note .selection-gloss {max-width:30em;display:-webkit-box;-webkit-line-clamp:4;-webkit-box-orient:vertical;overflow:hidden}
+.folio-library .folio-grid[hidden], .folio-library #book-shelf[hidden], .folio-library #lib-filters[hidden] {display:none}
+.shelf-group h3 {margin:1.25rem 0 .4rem;color:var(--pine);font-size:1.05rem}
+.shelf-group h3 small {color:var(--sub);font-weight:400;margin-left:.35rem}

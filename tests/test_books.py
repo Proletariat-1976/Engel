@@ -140,14 +140,14 @@ def test_book_context_and_duplicate_avoidance(client):
 
 def test_batch_rolls_back_on_write_failure(client,monkeypatch):
     db = client.app.state.db
-    create = db.create_custom_entry
-    def write(payload,*args,**kwargs):
+    create = db._create_book_entry
+    def write(conn,target,payload,*args,**kwargs):
         if payload['headword']=='jazz':
             raise ValueError('simulated failure')
-        return create(payload,*args,**kwargs)
-    monkeypatch.setattr(db,'create_custom_entry',write)
+        return create(conn,target,payload,*args,**kwargs)
+    monkeypatch.setattr(db,'_create_book_entry',write)
     response = client.post('/api/import/commit',json=dict(default_lang='en',raw_text='ink | 墨水\njazz | 爵士乐'))
-    assert response.status_code==400
+    assert response.status_code==400 and 'simulated failure' in response.json()['detail']
     assert db.count_entries_by_lang('en')==2 and not db.library_page('en',book_id='personal_en')[1]
 
 

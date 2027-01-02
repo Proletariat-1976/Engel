@@ -8,7 +8,7 @@ import json
 import re
 import uuid
 
-from app.core import holdouts, migrations, usages, relation_sync
+from app.core import holdouts, migrations, usages, relation_sync, wordbook_catalog
 from app.core.books import IN_SCOPE, LEVELS
 from app.core.exchange import MAX_ENTRIES, _uid, study_mode, validate_recognition
 from app.core.extensions import Extensions
@@ -436,17 +436,37 @@ def _roots_only(decoded):
 
 
 def _official_course(uid):
-    return isinstance(uid, str) and re.fullmatch(r'lr:(?:en:(?:a[12]|b[12]|c[12])|de:(?:a[12]|b1))', uid)
+    return wordbook_catalog.is_official_uid(uid)
 
 
 def _original_book(conn, lang, source, fallback):
+    bound = conn.execute(
+        "SELECT id FROM books WHERE lang=? AND portable_uid=? AND uninstalled=0 AND study_mode='recall' AND kind!='personal'",
+        (lang, source),
+    ).fetchone()
+    if bound:
+        return bound[0]
     rows = conn.execute('''SELECT DISTINCT b.id FROM books b JOIN import_batches i
         ON json_extract(i.payload,'$.book_id')=b.id WHERE b.lang=? AND b.uninstalled=0
-        AND b.study_mode='recall' AND json_extract(i.payload,'$.metadata.book_uid')=?''', (lang,source))
-    targets = [row[0] for row in rows if _course_source(conn,row[0]) == source]
+        AND b.kind!='personal' AND b.study_mode='recall' AND json_extract(i.payload,'$.metadata.book_uid')=?''', (lang,source))
+    targets = [row[0] for row in rows if _course_source(conn,row[0]) == source
+               and wordbook_catalog.source_uids(conn, row[0]) == {source}]
     if len(targets) > 1:
         raise ValueError('有多本同来源词书，请手动选择要更新的原册')
     return targets[0] if targets else fallback
+
+
+def _resolve_recall_title(conn, lang, title, uid):
+    if not conn.execute('SELECT 1 FROM books WHERE lang=? AND title=?', (lang, title)).fetchone():
+        return title
+    candidate = f'{title}（{uid}）'[:50]
+    if not conn.execute('SELECT 1 FROM books WHERE lang=? AND title=?', (lang, candidate)).fetchone():
+        return candidate
+    for index in range(2, 100):
+        numbered = f'{title[:44]} ({index})'
+        if not conn.execute('SELECT 1 FROM books WHERE lang=? AND title=?', (lang, numbered)).fetchone():
+            return numbered
+    raise ValueError('已有同名词书，请先重命名后再导入')
 
 
 def _import_target(db, conn, lang, book_id, decoded, *, install=False, prefer_package_target=False):
@@ -455,20 +475,60 @@ def _import_target(db, conn, lang, book_id, decoded, *, install=False, prefer_pa
     if _roots_only(decoded):
         return db.target_book(conn, lang), 'recall'
     if decoded is None:
-        target = db.target_book(conn, lang, book_id)
+        target = db.target_book(conn, lang, book_id, capture=True)
         return target, db.book_mode(conn, target)
     meta = decoded[0]
+    if meta['lang'] != lang:
+        raise ValueError('词书语种不符')
     mode = study_mode(meta.get('study_mode', 'recall'))
-    if mode != 'recognition':
-        if prefer_package_target and _official_course(meta.get('book_uid')):
-            book_id = _original_book(conn, lang, meta['book_uid'], book_id)
-        target = db.target_book(conn, lang, book_id)
-        if db.book_mode(conn, target) != mode:
-            raise ValueError('不能将默写词书导入认读册')
-        return target, mode
-    if meta['lang'] != lang or (len(decoded) > 2 and decoded[2]):
+    if mode == 'recognition' and len(decoded) > 2 and decoded[2]:
         raise ValueError('认读词书语种不符或包含关系网')
     uid = _uid(meta.get('book_uid'))
+    if book_id == f'personal_{lang}':
+        raise ValueError('成品词书（.vbook）须独立成册，不能导入个人词本')
+    if mode != 'recognition':
+        if book_id is None or prefer_package_target:
+            matched = _original_book(conn, lang, uid, None)
+            if matched == f'personal_{lang}':
+                matched = None
+            if matched is None:
+                row = conn.execute("SELECT * FROM books WHERE lang=? AND portable_uid=? AND kind!='personal'", (lang, uid)).fetchone()
+                if row and row['study_mode'] != mode:
+                    raise ValueError('不能将默写词书导入认读册')
+                if row and not row['uninstalled']:
+                    matched = row['id']
+            if matched:
+                if install:
+                    row = conn.execute('SELECT portable_uid, kind FROM books WHERE id=?', (matched,)).fetchone()
+                    if row and row['kind'] != 'personal' and row['portable_uid'] is None and not conn.execute(
+                        'SELECT 1 FROM books WHERE lang=? AND portable_uid=? AND id!=?', (lang, uid, matched)
+                    ).fetchone():
+                        conn.execute('UPDATE books SET portable_uid=? WHERE id=?', (uid, matched))
+                return matched, mode
+            target = uuid.uuid5(uuid.NAMESPACE_URL, f'engel:recall:{lang}:{uid}').hex
+            if conn.execute('SELECT 1 FROM books WHERE id=?', (target,)).fetchone():
+                target = uuid.uuid4().hex
+            title = _resolve_recall_title(conn, lang, meta['title'], uid)
+            if install:
+                conn.execute(
+                    "INSERT INTO books(id,lang,title,kind,enabled,level,study_mode,portable_uid) VALUES(?,?,?,'custom',1,'',?,?)",
+                    (target, lang, title, mode, uid),
+                )
+            return target, mode
+        target = db.target_book(conn, lang, book_id)
+        target_row = conn.execute('SELECT * FROM books WHERE id=?', (target,)).fetchone()
+        if target_row['study_mode'] != mode:
+            raise ValueError('不能将默写词书导入认读册')
+        if target_row['portable_uid'] and target_row['portable_uid'] != uid:
+            raise ValueError('该词书已绑定其他来源，不能混装不同词书包')
+        existing_course = _course_source(conn, target)
+        if (existing_course and existing_course != uid) or wordbook_catalog.source_uids(conn, target) - {uid}:
+            raise ValueError('该词书已绑定其他来源，不能混装不同词书包')
+        if install and not target_row['portable_uid'] and not conn.execute(
+            'SELECT 1 FROM books WHERE lang=? AND portable_uid=? AND id!=?', (lang, uid, target)
+        ).fetchone():
+            conn.execute('UPDATE books SET portable_uid=? WHERE id=?', (uid, target))
+        return target, mode
     row = conn.execute('SELECT * FROM books WHERE lang=? AND portable_uid=?', (lang, uid)).fetchone()
     if row:
         if row['study_mode'] != mode or (book_id and book_id != row['id']):
@@ -503,10 +563,13 @@ def _recognition_title(conn, lang, title):
 def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading=False, mode='recall', revise_fields=False):
     if decoded is None:
         result = parse_batch_text(raw_text, lang, catalog_mode=True, recognition=mode=='recognition')
+        # A pasted TXT export must not turn its destination into a package.
+        result['metadata'].pop('book_uid', None)
     else:
         meta, entries = decoded[:2]
         if meta['lang'] != lang:
             raise ValueError('词书语种不符')
+        wordbook_catalog.check_min_app_version(meta.get('min_app_version'))
         result = dict(metadata=meta, entries=[dict(e) for e in entries], errors=[], warnings=[],
                       format_detected='vbook', duplicates=[])
         if mode == 'recognition':
@@ -522,19 +585,23 @@ def _plan(db, conn, raw_text, lang, target, domain, level, decoded, *, upgrading
                                 or meta.get('book_uid') in LEGACY_COURSES or (len(decoded)>2 and decoded[2])):
         course = _uid(meta.get('book_uid'))
     installed_course = _course_source(conn, target) if course else None
-    if _official_course(course) and installed_course == course:
+    if course and installed_course == course:
         row = conn.execute('''SELECT json_extract(payload,'$.metadata.version') FROM import_batches
             WHERE json_extract(payload,'$.book_id')=? AND json_extract(payload,'$.metadata.book_uid')=?
             ORDER BY rowid DESC LIMIT 1''', (target,course)).fetchone()
         if row and row[0]:
             current, incoming = str(row[0]), str(meta.get('version',''))
             result['installed_version'] = current
-            if all(re.fullmatch(r'[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}', v) for v in (current,incoming)):
-                if tuple(map(int,incoming.split('.'))) < tuple(map(int,current.split('.'))):
-                    raise ValueError(f'原册版本 {current} 高于导入版本 {incoming}。请使用新版词书，回退请恢复升级前的档案备份')
+            current_v = wordbook_catalog.parse_semver(current)
+            incoming_v = wordbook_catalog.parse_semver(incoming)
+            if current_v and incoming_v and incoming_v < current_v:
+                raise ValueError(f'原册版本 {current} 高于导入版本 {incoming}。请使用新版词书，回退请恢复升级前的档案备份')
     result['can_revise_fields'] = bool(course and installed_course == course and meta.get('version') and conn.execute('''SELECT 1 FROM import_batches
         WHERE json_extract(payload,'$.book_id')=? AND json_extract(payload,'$.metadata.book_uid')=?
         AND json_extract(payload,'$.metadata.version')!=? LIMIT 1''', (target, course, meta['version'])).fetchone())
+    # Batch previews opt into revisions only after this transaction establishes eligibility.
+    if revise_fields is None:
+        revise_fields = result['can_revise_fields']
     if revise_fields and not result['can_revise_fields']:
         raise ValueError('显式修订仅用于同一本已导入课程的新旧版本，不能用来跨来源覆盖词条')
     domain = domain.strip() or meta.get('domain', '')
@@ -705,11 +772,13 @@ def _attach(db, conn):
 def preview(db, raw_text, default_lang, book_id=None, domain='', level='', decoded=None, *, revise_fields=False, prefer_package_target=False):
     with db._connect_user() as conn:
         _attach(db, conn)
-        conn.execute('BEGIN')
+        if not conn.in_transaction:
+            conn.execute('BEGIN')
         target, mode = _import_target(db, conn, default_lang, book_id, decoded, prefer_package_target=prefer_package_target)
         result = _plan(db, conn, raw_text, default_lang, target, domain, level, decoded, mode=mode, revise_fields=revise_fields)[0]
         row = conn.execute('SELECT title,uninstalled FROM books WHERE id=?', (target,)).fetchone()
-        result['target_book'] = dict(id=target, title=row[0] if row else decoded[0]['title'],
+        title = row[0] if row else _resolve_recall_title(conn, default_lang, decoded[0]['title'], decoded[0]['book_uid']) if decoded and decoded[0].get('study_mode', 'recall') != 'recognition' else decoded[0]['title']
+        result['target_book'] = dict(id=target, title=title,
                                      action='restore' if row and row[1] else 'merge' if row else 'create')
         for entry in result['entries']:
             entry.pop('holdout', None)
@@ -947,8 +1016,9 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
         if selections.keys() - {str(i) for i in range(len(plans))}:
             raise ValueError('选择的行号无效')
         meta = result['metadata']
-        if mode == 'recognition' and decoded is not None:
-            _import_target(db, conn, default_lang, book_id, decoded, install=True)
+        if decoded is not None and not _roots_only(decoded):
+            _import_target(db, conn, default_lang, book_id, decoded, install=True,
+                           prefer_package_target=prefer_package_target)
         accepted = set()
         for i, (e, (options, revision, fields)) in enumerate(zip(result['entries'], plans)):
             if e['_blocked']:
@@ -992,7 +1062,8 @@ def commit(db, raw_text, default_lang, book_id=None, domain='', level='', decode
                     added += m
                     _alias(conn, data.get('sense_uid'), match['sense_uid'])
                 else:
-                    entry, _ = db.create_custom_entry(data, skip_stage0, book_id=target, connection=conn, allow_pending=True)
+                    # _import_target already validated the destination for this entire batch.
+                    entry, _ = db._create_book_entry(conn, target, data, skip_stage0, allow_pending=True)
                     if course:
                         for ctx in entry.contexts:
                             if ctx.sentence != '___':

@@ -16,6 +16,8 @@ import httpx
 import uvicorn
 
 from app.api.server import create_app
+from app.audio.kokoro_worker import shutdown_all_workers
+from app.core.translation_worker import shutdown_translation_workers
 from app.paths import FRONTEND_DIR, USER_DATA_DIR, ensure_runtime_dirs
 from app.startup_trace import record_startup
 
@@ -49,7 +51,7 @@ def _set_windows_app_id() -> None:
     if sys.platform != "win32":
         return
     try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Engel.Public.Desktop")
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Engel.Desktop")
     except Exception:
         pass
 
@@ -60,12 +62,12 @@ def _acquire_single_instance_mutex() -> int | None:
         return None
     try:
         kernel32 = ctypes.windll.kernel32
-        handle = kernel32.CreateMutexW(None, False, "Local\\EngelPublicDesktopSingleInstance")
+        handle = kernel32.CreateMutexW(None, False, "Local\\EngelDesktopSingleInstance")
         ERROR_ALREADY_EXISTS = 183
         if handle and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
             kernel32.CloseHandle(handle)
             # Try focusing an already-open Engel window
-            hwnd = ctypes.windll.user32.FindWindowW(None, "Engel — Public")
+            hwnd = ctypes.windll.user32.FindWindowW(None, "Engel")
             if hwnd:
                 ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE
                 ctypes.windll.user32.SetForegroundWindow(hwnd)
@@ -139,7 +141,11 @@ def start_background_server(
     token = secrets.token_urlsafe(24)
     asgi_app = create_app(session_token=token)
     record_startup("application and profile initialized")
-    saved_theme = asgi_app.state.db.get_settings().theme
+    db = getattr(asgi_app.state, "db", None)
+    try:
+        saved_theme = db.get_settings().theme if db is not None else "paper"
+    except Exception:
+        saved_theme = "paper"
     bg_color = THEME_BG_COLORS.get(saved_theme, "#323437")
 
     # log_config=None avoids uvicorn's DefaultFormatter calling sys.stdout.isatty() under pythonw.exe
@@ -200,6 +206,9 @@ def run_desktop() -> None:
             except KeyboardInterrupt:
                 server.should_exit = True
                 thread.join(timeout=2.5)
+            finally:
+                shutdown_all_workers()
+                shutdown_translation_workers()
             return
 
         import webview
@@ -207,7 +216,7 @@ def run_desktop() -> None:
 
         webview.settings['ALLOW_DOWNLOADS'] = True  # save local backups and exported books
         window = webview.create_window(
-            title="Engel — Public",
+            title="Engel",
             url=url,
             width=1100,
             height=760,
@@ -228,6 +237,8 @@ def run_desktop() -> None:
             record_startup("WebView2 main loop returned")
             server.should_exit = True
             thread.join(timeout=2.5)
+            shutdown_all_workers()
+            shutdown_translation_workers()
     except Exception as exc:
         ensure_runtime_dirs()
         tb = traceback.format_exc()
@@ -254,6 +265,9 @@ def run_server_only() -> None:
     except KeyboardInterrupt:
         server.should_exit = True
         thread.join(timeout=2.5)
+    finally:
+        shutdown_all_workers()
+        shutdown_translation_workers()
 
 
 if __name__ == "__main__":

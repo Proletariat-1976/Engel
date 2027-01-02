@@ -1,6 +1,8 @@
 import { api } from "./api.js";
-import { sound, audioGuide } from "./audio.js";
-import { esc } from "./catalog.js";
+import { describeVoiceAvailability, sound, voiceFields } from "./audio.js";
+import { esc, openDictionaries } from "./catalog.js";
+import { bindComponentsCenter } from "./components.js";
+import { openLegacyMigrationModal, renderPendingAudioConfigCard } from "./legacy-migration.js";
 import { bindRelearning } from "./placement.js";
 import { bindProfiles } from "./profiles.js";
 import { applyTypography, bindTypography, typographyFields } from "./typography.js";
@@ -147,7 +149,193 @@ function bindStorageMaintenance(detailsEl) {
   });
 }
 
-export async function renderSettings({ restore = false } = {}) {
+function bindBookPrewarmPanel(panel, lang) {
+  if (!panel) return;
+  const body = panel.querySelector(".prewarm-body");
+  if (!body) return;
+  let pollTimer = null;
+  let busy = false;
+  let loaded = false;
+
+  const stopPolling = () => {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const renderJobHtml = (job) => {
+    if (!job || job.state === "idle") return "";
+    const labels = { running: "正在生成", paused: "已暂停", completed: "已完成", cancelled: "已取消" };
+    const total = Math.max(1, (job.total || 0) - (job.skipped || 0));
+    const finished = (job.done || 0) + (job.failed || 0);
+    return `
+      <div class="profile-line" style="align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:10px;padding:8px;border:1px solid var(--border);border-radius:6px">
+        <span><strong>${esc(job.book_title || "当前任务")}</strong> · ${esc(labels[job.state] || job.state)}：${finished} / ${total}（跳过已缓存 ${job.skipped || 0}${job.failed ? `，失败 ${job.failed}` : ""}）</span>
+        <div style="display:flex;gap:8px">
+          ${job.state === "running" ? `<button type="button" class="btn btn-sm" data-prewarm-action="pause">暂停</button>` : ""}
+          ${job.state === "paused" ? `<button type="button" class="btn btn-sm" data-prewarm-action="resume">继续</button>` : ""}
+          ${job.state === "running" || job.state === "paused" ? `<button type="button" class="btn btn-sm" data-prewarm-action="cancel">取消</button>` : ""}
+        </div>
+      </div>
+      ${job.error ? `<div class="book-note voice-missing" style="margin-bottom:8px">${esc(job.error)}</div>` : ""}`;
+  };
+
+  const bindJobControls = (container, refresh) => {
+    container.querySelectorAll("[data-prewarm-action]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (busy) return;
+        busy = true;
+        btn.disabled = true;
+        const action = btn.dataset.prewarmAction;
+        try {
+          if (action === "pause") await api.pauseAudioPrewarm();
+          else if (action === "resume") await api.resumeAudioPrewarm();
+          else if (action === "cancel") await api.cancelAudioPrewarm();
+          await refresh();
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          busy = false;
+        }
+      });
+    });
+  };
+
+  const renderPanel = (data) => {
+    if (!body.isConnected) { stopPolling(); return; }
+    const job = data.job || { state: "idle" };
+    const active = job.state === "running" || job.state === "paused";
+    const rows = (data.books || []).map((b) => `
+      <div class="profile-line" style="align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-top:8px">
+        <span><strong>${esc(b.title)}</strong>：共 ${b.total} 词，已缓存 ${b.cached}，待生成 ${b.pending}${b.pending ? `（约 ${Number(b.estimated_mb || 0).toFixed(1)} MB）` : ""}</span>
+        <button type="button" class="btn btn-sm" data-prewarm-book="${esc(b.id)}" ${!b.pending || active ? "disabled" : ""}>${b.pending ? "提前生成" : "已就绪"}</button>
+      </div>`).join("") || `<div class="book-note">当前语种暂无可生成的词书。</div>`;
+
+    body.innerHTML = `${renderJobHtml(job)}
+      <div class="book-note" style="margin-bottom:6px">学习中的即时朗读和后续预取始终优先；生成期间可随时暂停或取消。</div>
+      ${rows}`;
+
+    bindJobControls(body, load);
+    body.querySelectorAll("[data-prewarm-book]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (busy) return;
+        busy = true;
+        btn.disabled = true;
+        try {
+          await api.startAudioPrewarm(btn.dataset.prewarmBook);
+          showToast("已开始在后台提前生成本册语音");
+          await load();
+        } catch (err) {
+          showToast(err.message);
+          btn.disabled = false;
+        } finally {
+          busy = false;
+        }
+      });
+    });
+
+    if (job.state === "running") {
+      if (!pollTimer) {
+        pollTimer = setInterval(async () => {
+          if (!body.isConnected) { stopPolling(); return; }
+          try {
+            const st = await api.getAudioPrewarmStatus();
+            if (!body.isConnected) { stopPolling(); return; }
+            if (st.job?.state !== "running") {
+              stopPolling();
+              await load();
+            } else {
+              const jobSlot = body.querySelector(".profile-line");
+              if (jobSlot) {
+                const wrapper = document.createElement("div");
+                wrapper.innerHTML = renderJobHtml(st.job);
+                const nextEl = wrapper.firstElementChild;
+                if (nextEl) {
+                  jobSlot.replaceWith(nextEl);
+                  bindJobControls(body, load);
+                }
+              }
+            }
+          } catch {
+            stopPolling();
+          }
+        }, 1200);
+      }
+    } else {
+      stopPolling();
+    }
+  };
+
+  const load = async () => {
+    const data = await api.getAudioPrewarmBooks(lang);
+    if (body.isConnected) renderPanel(data);
+  };
+
+  panel.addEventListener("toggle", async () => {
+    if (!panel.open) { stopPolling(); return; }
+    if (!loaded) {
+      loaded = true;
+      body.textContent = "正在估算各词书语音占用…";
+    }
+    try {
+      await load();
+    } catch (err) {
+      loaded = false;
+      if (body.isConnected) body.textContent = `读取失败：${err.message}`;
+    }
+  });
+}
+
+function bindVoiceStatusControls(vp, audioStatus) {
+  const bindOpenSpeech = () => {
+    vp.querySelectorAll("[data-open-speech-settings]").forEach((btn) => {
+      if (btn.dataset.boundSpeech) return;
+      btn.dataset.boundSpeech = "1";
+      btn.addEventListener("click", async () => {
+        try {
+          await api.openWindowsSpeechSettings();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+  };
+
+  const refreshRow = (lang) => {
+    const select = vp.querySelector(`#set-audio-engine-${lang}`);
+    const slot = vp.querySelector(`[data-voice-status="${lang}"]`);
+    if (!select || !slot) return;
+    const info = describeVoiceAvailability(lang, select.value, audioStatus);
+    slot.className = info.ok ? "book-note" : "book-note voice-missing";
+    slot.innerHTML = `当前朗读：${esc(info.active)}${info.needsWindowsVoice ? ` <button type="button" class="text-btn accent" data-open-speech-settings>打开 Windows 语音设置</button>` : ""}`;
+    bindOpenSpeech();
+  };
+
+  const refreshAll = () => {
+    refreshRow("en");
+    refreshRow("de");
+  };
+
+  vp.querySelector("#set-audio-engine-en")?.addEventListener("change", () => refreshRow("en"));
+  vp.querySelector("#set-audio-engine-de")?.addEventListener("change", () => refreshRow("de"));
+  bindOpenSpeech();
+
+  const synth = globalThis.window?.speechSynthesis;
+  if (synth?.addEventListener) {
+    const onVoicesChanged = () => {
+      if (!vp.querySelector('[data-voice-status="en"]')) {
+        synth.removeEventListener("voiceschanged", onVoicesChanged);
+        return;
+      }
+      refreshAll();
+    };
+    synth.addEventListener("voiceschanged", onVoicesChanged);
+  }
+  return refreshAll;
+}
+
+export async function renderSettings({ restore = false, components = false } = {}) {
   const seq = setActiveNav("settings");
   const vp = document.getElementById("viewport");
   try {
@@ -167,11 +355,35 @@ export async function renderSettings({ restore = false } = {}) {
           </div>
           <p>配置保存在当前本地学习档案中。</p>
         </div>
-        <section id="profiles" class="sub-block">读取本地档案…</section>
+        <section class="sub-block" id="data-and-backup">
+          <div class="toolbar"><strong>数据与备份</strong>
+            <div class="toolbar-group">
+              <button type="button" class="btn btn-sm" id="btn-legacy-migrate">从旧版 Engel 文件夹一键迁移</button>
+              <button type="button" class="btn btn-sm" id="btn-open-data-dir">打开数据文件夹</button>
+            </div>
+          </div>
+          <div id="pending-audio-config-slot" hidden style="margin-top:8px"></div>
+          <section id="profiles" style="margin-top:10px">读取本地档案…</section>
+          <details id="storage-maintenance" style="margin-top:10px">
+            <summary>存储与维护（旧快照瘦身 · 数据库整理）</summary>
+            <div class="storage-body book-note">展开以读取存储占用…</div>
+          </details>
+          <div class="book-note" style="margin-top:10px">
+            数据分层：<strong>不可再生数据</strong>（学习记录、手改词条、<code>recordings/</code> 自录音）严格保护 ·
+            <strong>用户配置</strong>（学习设置、启停、语音偏好）原样保留 ·
+            <strong>可重获取资源</strong>（官方词书、模型、词典原件）可校验重装 ·
+            <strong>可重建缓存</strong>（<code>cache/audio/</code> 合成音频、临时文件）可安全清理。
+          </div>
+        </section>
         <details id="relearning" class="sub-block"></details>
-        <details id="storage-maintenance" class="sub-block">
-          <summary>存储与维护（旧快照瘦身 · 数据库整理）</summary>
-          <div class="storage-body book-note">展开以读取存储占用…</div>
+        <details id="components-center" class="sub-block">
+          <summary>扩展组件中心（高清语音 · 离线词典 · 离线翻译）</summary>
+          <div class="toolbar-group"><strong>离线词典</strong>
+            <button type="button" class="text-btn accent" data-dictionary="en">管理英语词典</button>
+            <button type="button" class="text-btn accent" data-dictionary="de">管理德语词典</button>
+          </div>
+          <p class="book-note">可查看已安装词典、导入本地文件或卸载。词典用于查词和匹配释义，不会自动生成训练卡。</p>
+          <div class="components-body book-note">展开以查看可选组件、依赖关系与许可说明…</div>
         </details>
       <form id="settings-form" class="page-wrap">
         ${typographyFields()}
@@ -248,11 +460,15 @@ export async function renderSettings({ restore = false } = {}) {
               </select>
             </div>
             <div class="form-group">
-              <label>本地音频缓存</label>
-              <div style="font-family:var(--font-mono);font-size:13px;color:var(--sub);padding:9px 0">
-                已缓存 ${audioStatus.cached_files || 0} 条音频
-              </div>
+              <label for="set-audio-volume">朗读音量 · <output for="set-audio-volume" id="audio-volume-label">${Math.round(s.audio_volume * 100)}%</output></label>
+              <input type="range" id="set-audio-volume" min="0" max="300" step="10" value="${Math.round(s.audio_volume * 100)}"
+                     aria-describedby="audio-volume-note">
             </div>
+          </div>
+          <div class="book-note" id="audio-volume-note">单词和例句共用音量，100% 为原声。偏轻时可先试 150%，不影响按键和判分音效。系统语音最高 100%。</div>
+          <div class="book-note" id="audio-cache-note" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+            <span id="audio-cache-summary">离线合成缓存 ${audioStatus.cached_files || 0} 条（约 ${Number(audioStatus.cache_mb || 0).toFixed(1)} MB） · 用户自录音 ${audioStatus.recordings_files || 0} 条（约 ${Number(audioStatus.recordings_mb || 0).toFixed(1)} MB，清理缓存不会触碰）</span>
+            <button type="button" class="text-btn" id="clear-audio-cache-btn" ${(audioStatus.cached_files || 0) ? "" : "disabled"}>清理离线合成缓存</button>
           </div>
           <label class="checkbox-row">
             <input id="set-audio-autoplay" type="checkbox" ${s.audio_autoplay ? "checked" : ""}>
@@ -262,8 +478,7 @@ export async function renderSettings({ restore = false } = {}) {
             <input id="set-sfx-enabled" type="checkbox" ${s.sfx_enabled ? "checked" : ""}>
             <span>开启轻量按键与判分音效</span>
           </label>
-          <p class="book-note">优先播放本地缓存。没有音频时可照常学习，听音提示未播放不计辅助。外部程序配置由本机各档案共用，缓存按档案分开。</p>
-          <button id="audio-guide" type="button" class="text-btn" title="${audioGuide}">查看外部音频生成器下载与导入教程</button>
+          ${voiceFields(s, audioStatus)}
         </div>
 
         <div style="display:flex;justify-content:flex-end">
@@ -273,26 +488,78 @@ export async function renderSettings({ restore = false } = {}) {
       </div>
     `;
 
-    vp.querySelector('#audio-guide').onclick = async () => {
-      try {
-        const {text} = await api.audioGuide();
-        if (seq === state.viewSeq) openModal('外部音频生成器下载与导入教程',
-          '<pre style="white-space:pre-wrap;overflow-wrap:anywhere;font:inherit;line-height:1.7"></pre>',
-          body => { body.querySelector('pre').textContent = text; });
-      } catch { showToast(`请在项目目录打开 ${audioGuide}`); }
-    };
-
     const profiles = vp.querySelector('#profiles');
     bindProfiles(profiles, openModal).then(() => {
       if (!restore || !profiles.isConnected) return;
-      profiles.querySelector('details').open = true;
-      profiles.querySelector('#profile-name').focus();
+      const details = profiles.querySelector('details');
+      if (details) details.open = true;
+      profiles.querySelector('#profile-name')?.focus();
     }).catch(err => { profiles.textContent = err.message; });
+    const pendingAudioSlot = vp.querySelector('#pending-audio-config-slot');
+    const refreshPendingAudio = () => api.getPendingAudioConfig().then(({ pending }) => {
+      if (pendingAudioSlot?.isConnected) {
+        renderPendingAudioConfigCard(pendingAudioSlot, pending, {
+          showToast,
+          async onResolved() {
+            try {
+              const next = await api.getAudioStatus();
+              Object.assign(audioStatus, next);
+              sound.setStatus(audioStatus);
+              refreshVoiceStatus();
+            } catch { /* ignore */ }
+          },
+        });
+      }
+    }).catch(() => {});
+    refreshPendingAudio();
+    vp.querySelector('#btn-legacy-migrate')?.addEventListener('click', () => {
+      openLegacyMigrationModal({
+        openModal,
+        showToast,
+        onDone: () => {
+          refreshPendingAudio();
+          bindProfiles(profiles, openModal).catch(() => {});
+        },
+      });
+    });
+    vp.querySelector('#btn-open-data-dir')?.addEventListener('click', () => {
+      api.openDataDir().catch((err) => showToast(err.message));
+    });
     setupRelearning();
     const storageDetails = vp.querySelector("#storage-maintenance");
     if (storageDetails) bindStorageMaintenance(storageDetails);
+    const center = vp.querySelector('#components-center');
+    const refreshComponents = bindComponentsCenter(center, {
+      openModal,
+      showToast,
+      async onAudioChange() {
+        try {
+          const next = await api.getAudioStatus();
+          Object.assign(audioStatus, next);
+          sound.setStatus(audioStatus);
+          refreshVoiceStatus();
+        } catch { /* keep UI responsive */ }
+      },
+    });
+    center.querySelectorAll('[data-dictionary]').forEach(btn => {
+      btn.onclick = () => openDictionaries(btn.dataset.dictionary, openModal, showToast,
+        () => refreshComponents().catch(err => showToast(err.message)));
+    });
+    if (components) {
+      center.open = true;
+      center.scrollIntoView({block:'start'});
+    }
+    const refreshVoiceStatus = bindVoiceStatusControls(vp, audioStatus);
+    bindBookPrewarmPanel(vp.querySelector("#audio-prewarm-panel"), state.currentLang);
     const readPlan = bindDailyPlan(vp.querySelector('#settings-form'));
     const readType = bindTypography(vp.querySelector('#settings-form'), s.typography);
+    const volume = vp.querySelector('#set-audio-volume');
+    const volumeLabel = vp.querySelector('#audio-volume-label');
+    volume.oninput = () => {
+      volumeLabel.value = `${volume.value}%`;
+      volume.setAttribute('aria-valuetext', volumeLabel.value);
+    };
+    volume.oninput();
     document.getElementById("settings-form").addEventListener("submit", async (e) => {
       e.preventDefault();
       const updated = {
@@ -310,7 +577,15 @@ export async function renderSettings({ restore = false } = {}) {
         bare_cue_enabled: document.getElementById("set-bare-cue").checked,
         audio_autoplay: document.getElementById("set-audio-autoplay").checked,
         audio_speed: Number(document.getElementById("set-audio-speed").value) || 1.0,
+        audio_volume: volume.valueAsNumber / 100,
         sfx_enabled: document.getElementById("set-sfx-enabled").checked,
+        audio_engine_en: document.getElementById("set-audio-engine-en")?.value || "auto",
+        audio_engine_de: document.getElementById("set-audio-engine-de")?.value || "auto",
+        ...(audioStatus.capabilities?.kokoro ? {
+          english_voice: document.getElementById("set-english-voice").value,
+          wikimedia_enabled: document.getElementById("set-wikimedia").checked,
+          proxy_url: document.getElementById("set-proxy").value.trim(),
+        } : {}),
       };
       try {
         state.settings = await api.saveSettings(updated);
@@ -330,6 +605,60 @@ export async function renderSettings({ restore = false } = {}) {
       });
     }
 
+    const clearCacheBtn = vp.querySelector("#clear-audio-cache-btn");
+    const cacheSummary = vp.querySelector("#audio-cache-summary");
+    if (clearCacheBtn && cacheSummary) {
+      clearCacheBtn.addEventListener("click", async () => {
+        clearCacheBtn.disabled = true;
+        clearCacheBtn.textContent = "清理中…";
+        try {
+          const res = await api.clearAudioCache(true);
+          const st = res.status || {};
+          audioStatus.cached_files = st.cached_files || 0;
+          audioStatus.cache_bytes = st.cache_bytes || 0;
+          audioStatus.cache_mb = st.cache_mb || 0;
+          audioStatus.recordings_files = st.recordings_files ?? audioStatus.recordings_files ?? 0;
+          audioStatus.recordings_mb = st.recordings_mb ?? audioStatus.recordings_mb ?? 0;
+          cacheSummary.textContent = `离线合成缓存 ${audioStatus.cached_files} 条（约 ${Number(audioStatus.cache_mb).toFixed(1)} MB） · 用户自录音 ${audioStatus.recordings_files} 条（约 ${Number(audioStatus.recordings_mb).toFixed(1)} MB，清理缓存不会触碰）`;
+          clearCacheBtn.textContent = "清理离线合成缓存";
+          clearCacheBtn.disabled = audioStatus.cached_files === 0;
+          showToast(`已清理 ${res.removed_files} 条离线缓存（释放 ${Number(res.freed_mb || 0).toFixed(1)} MB）`);
+        } catch (err) {
+          showToast(err.message);
+          if (state.view === "settings" && clearCacheBtn.isConnected) {
+            clearCacheBtn.disabled = false;
+            clearCacheBtn.textContent = "清理离线合成缓存";
+          }
+        }
+      });
+    }
+
+    vp.querySelectorAll("[data-dl-model]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const code = btn.dataset.dlModel;
+        btn.disabled = true;
+        btn.textContent = "下载中…";
+        try {
+          await api.downloadAudioModel(code);
+          audioStatus.models[code].installed = true;
+          refreshVoiceStatus();
+          showToast(`${code.toUpperCase()} 离线语音模型已下载就绪`);
+          if (btn.isConnected) {
+            // Keep unsaved voice and other form choices intact.
+            const ready = document.createElement('span');
+            ready.className = 'book-note';
+            ready.textContent = '离线模型已就绪';
+            btn.replaceWith(ready);
+          }
+        } catch (err) {
+          showToast(err.message);
+          if (state.view === "settings" && btn.isConnected) {
+            btn.disabled = false;
+            btn.textContent = "重试下载";
+          }
+        }
+      });
+    });
   } catch (err) {
     vp.innerHTML = `<div class="page-wrap">加载设置失败：${esc(err.message)}</div>`;
   }

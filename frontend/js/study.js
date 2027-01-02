@@ -672,7 +672,7 @@ export function renderActiveBody() {
           <button id="btn-hint" class="text-btn" title="提示（小键盘 1 / Alt+1 / F1）" ${cue.hint_level >= 2 ? "disabled" : ""}>
             <kbd>1</kbd> ${cue.hint_level === 0 ? "提示" : cue.hint_level === 1 ? "字母骨架" : "已提示"}
           </button>
-          <button id="btn-audio-clue" class="text-btn" title="听目标词读音（F2 / 小键盘 2 / Alt+2 / Alt+L）"><kbd>F2</kbd> 听发音</button>
+          <button id="btn-audio-clue" class="text-btn" title="${cue.mode === 'form_drill' ? '听当前空的词形，计入辅助' : '听目标词读音'}（F2 / 小键盘 2 / Alt+2 / Alt+L）"><kbd>F2</kbd> ${cue.mode === 'form_drill' ? '听当前词形' : '听发音'}</button>
           <button id="btn-reveal" class="text-btn" title="直接看答案（小键盘 3 / Alt+3 / 空框回车）"><kbd>3</kbd> 直接看答案</button>
           <button id="btn-submit" class="text-btn accent" title="空着按 Enter 直接揭晓，填完按 Enter 提交"><kbd>Enter</kbd> 揭晓</button>
         </div>
@@ -903,7 +903,8 @@ export async function playZeroSpoilerCueAudio() {
   if (state.hintLoading) return;
   state.hintLoading = true;
   try {
-    const played = await sound.speakCardCue(cue.card_id, cue.context_id, 'word', {force:true});
+    const formIndex = cue.mode === 'form_drill' ? Number(state.lastFocusedInput?.dataset.blankGroup ?? 0) : undefined;
+    const played = await sound.speakCardCue(cue.card_id, cue.context_id, 'word', {force:true, formIndex});
     if (played) {
       aids.used_audio = true;
       await api.recordAid(cue,'audio');

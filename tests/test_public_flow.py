@@ -28,7 +28,6 @@ def test_empty_install_import_recall_restart(tmp_path, monkeypatch):
         cover = client.get('/api/cover?lang=en').raise_for_status().json()
         assert cover['all_total_entries'] == 0 and cover['quote']['id'] == 'q_fallback'
         assert client.get('/api/quote/next').json()['quote']['id'] == 'q_fallback'
-        assert 'data/audio.json' in client.get('/api/audio/guide').raise_for_status().json()['text']
         assert client.get('/api/session/next?lang=en').json()['status'] == 'done'
         payload = dict(default_lang='en', vbook=base64.b64encode(book).decode('ascii'))
         preview = client.post('/api/import/preview', json=payload).raise_for_status().json()
@@ -38,7 +37,7 @@ def test_empty_install_import_recall_restart(tmp_path, monkeypatch):
         assert cue['mode'] == 'stage0_encode'
         client.post('/api/session/stage0/complete', json={'card_id': cue['card_id']}).raise_for_status()
         cue = client.get('/api/session/next?lang=en&force_cooldown_bypass=true').raise_for_status().json()['cue']
-        missing = client.post('/api/audio/prepare', json={'lang': 'en', 'kind': 'word', 'text': word})
+        missing = client.post('/api/audio/prepare', json={'lang': 'en', 'kind': 'word', 'text': word, 'local_only': True})
         assert missing.status_code == 404
         fields = {key: cue[key] for key in ('card_id', 'context_id', 'mode', 'question_id', 'submission_id')}
         answer = client.post('/api/session/submit', json=dict(fields, user_answers=[word])).raise_for_status().json()

@@ -1,5 +1,5 @@
 import { api } from "./api.js";
-import { esc, bindBatch, openDictionaries } from "./catalog.js";
+import { esc, bindBatch } from "./catalog.js";
 import { readingNotes } from "./lexicon.js";
 import { state, nav, copyTextToClipboard, showToast, setActiveNav, openModal, currentPluginMeta, hasUnsavedCaptureDraft, makeEmptyContext, editableBook } from "./shared.js";
 
@@ -11,6 +11,7 @@ export { makeEmptyContext } from "./shared.js";
 
 
 export async function renderCapture() {
+  if (state.view !== 'capture') state.captureBook = '';
   const seq = setActiveNav("capture");
   const vp = document.getElementById("viewport");
   vp.textContent = '读取词书…';
@@ -24,23 +25,31 @@ export async function renderCapture() {
   }
   const tab = state.captureTab || "batch";
   const meta = currentPluginMeta();
+  const targets = state.books.filter(editableBook);
+  if (!targets.some(b => b.id === state.captureBook)) {
+    state.captureBook = targets.find(b => b.kind === 'personal')?.id || '';
+  }
 
   vp.innerHTML = `
     <div class="page-wrap" style="gap:.85rem">
       <div class="page-head toolbar">
-        <h2>${esc(meta.display_name)} · 录卡与批量导入</h2>
-        <button class="text-btn" id="btn-dictionaries">离线词典</button>
+        <h2>${esc(meta.display_name)} · 录入新词</h2>
+        <div class="toolbar-group">
+          <button class="btn btn-sm" id="capture-lookup">查词</button>
+          <button class="text-btn accent" id="btn-capture-to-bookshelf">我的书架 · 导入 .vbook →</button>
+        </div>
       </div>
 
       <div class="tab-strip" role="tablist">
-        <button class="tab-btn ${tab === "batch" ? "active" : ""}" data-cap-tab="batch">批量导入</button>
+        <button class="tab-btn ${tab === "batch" ? "active" : ""}" data-cap-tab="batch">批量录词</button>
         <button class="tab-btn ${tab === "single" ? "active" : ""}" data-cap-tab="single">单条手填</button>
       </div>
 
       <div class="book-target"><label for="capture-book">保存到词书</label>
-        <select class="select" id="capture-book">${state.books.filter(editableBook).map(b => `<option value="${esc(b.id)}" ${state.captureBook === b.id ? 'selected' : ''}>${esc(b.title)}${b.enabled ? (b.level ? ' · 仅练 '+esc(b.level) : '') : ' · 已暂停'}</option>`).join('')}</select>
+        <select class="select" id="capture-book">${targets.map(b => `<option value="${esc(b.id)}" ${state.captureBook === b.id ? 'selected' : ''}>${esc(b.title)}${b.enabled ? (b.level ? ' · 仅练 '+esc(b.level) : '') : ' · 已暂停'}</option>`).join('')}</select>
         <button class="text-btn accent" id="capture-new-book">＋ 新建词书</button>
       </div>
+      <div class="book-note">新词保存到个人词本或自建词书。批量录词时，缺少释义的词会自动匹配本地词库和离线词典。<button type="button" class="text-btn" id="capture-components">管理离线词典 →</button></div>
       <div id="capture-tab-body"></div>
     </div>
   `;
@@ -48,13 +57,39 @@ export async function renderCapture() {
   const target = vp.querySelector('#capture-book');
   state.captureBook = target.value;
   target.onchange = () => { state.captureBook = target.value; };
-  vp.querySelector('#capture-new-book').onclick = () => nav.editBook(null, (id, title) => {
+  vp.querySelector('#capture-new-book').onclick = () => nav.editBook(null, (id, title, study_mode) => {
     if (seq !== state.viewSeq) return;
+    state.books.push({id, title, study_mode, origin:'custom', kind:'custom', can_capture:true});
     target.add(new Option(title, id, false, true));
     target.dispatchEvent(new Event('change'));
   });
-  vp.querySelector('#btn-dictionaries').onclick = () => openDictionaries(state.currentLang, openModal, showToast,
-    () => target.dispatchEvent(new Event('change')));
+  const canLeave = () => !hasUnsavedCaptureDraft() || confirm('离开录卡页将清空当前草稿，继续？');
+  vp.querySelector('#btn-capture-to-bookshelf').onclick = () => { if (canLeave()) nav.renderLibrary(true); };
+  vp.querySelector('#capture-components').onclick = () => { if (canLeave()) nav.renderSettings({ components: true }); };
+  vp.querySelector('#capture-lookup').onclick = () => {
+    const lang = state.currentLang;
+    openModal('本地查词', `<form class="book-form"><label>单词或短语<input class="input" maxlength="80" required></label>
+      <button class="btn btn-primary btn-sm">查询</button><div role="status"></div></form>`, body => {
+      const input = body.querySelector('input');
+      const result = body.querySelector('[role=status]');
+      input.value = vp.querySelector('#cap-headword')?.value || '';
+      input.focus();
+      body.querySelector('form').onsubmit = async e => {
+        e.preventDefault();
+        const text = input.value.trim();
+        if (!text) return;
+        const button = body.querySelector('button');
+        button.disabled = true;
+        result.textContent = '查询中…';
+        try {
+          const hit = await api.lookup({lang, text});
+          const source = {card:'本地词库',dictionary:'离线词典',translation:'离线翻译'}[hit.source];
+          result.textContent = source ? `${source} · ${hit.headword} ${hit.pos || ''}　${hit.gloss_zh || ''}` : '本地未查到';
+        } catch (err) { result.textContent = err.message; }
+        finally { button.disabled = false; }
+      };
+    });
+  };
   vp.querySelectorAll("[data-cap-tab]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (btn.dataset.capTab === state.captureTab) return;
@@ -103,10 +138,10 @@ export function renderBatchImportPanel() {
 
       <div class="step-card">
         <div class="toolbar-group">
-          <label class="step-title" for="imp-raw-text"><span class="step-num">01</span>粘贴词表或导入文件</label>
-          <input id="imp-file-input" type="file" accept=".vbook,.txt,.json,.jsonl,.md,.csv" hidden>
+          <label class="step-title" for="imp-raw-text"><span class="step-num">01</span>粘贴词表或导入文本文件</label>
+          <input id="imp-file-input" type="file" accept=".txt,.json,.jsonl,.md,.csv" hidden>
           <button id="btn-pick-file" type="button" class="btn btn-sm">选择文件</button>
-          <span id="imp-file-name" class="book-note" style="overflow-wrap:anywhere">.vbook、TXT、CSV、JSON / JSONL</span>
+          <span id="imp-file-name" class="book-note" style="overflow-wrap:anywhere">TXT、CSV、JSON / JSONL</span>
         </div>
         <textarea id="imp-raw-text" class="textarea" rows="5" style="font-family:var(--font-mono);font-size:0.84rem"
           placeholder="每行一个词或「词目 | 释义」，也可粘贴带 === 分隔的词块。&#10;CSV 列：词目、释义、例句、译文（后两列可省）。&#10;没有释义的词先查本地词库和离线词典，仍未匹配则标为待补全。"></textarea>
@@ -132,6 +167,7 @@ export function renderBatchImportPanel() {
   langSel.addEventListener("change", () => {
     nav.switchLanguageWorkspace(langSel.value);
   });
+
 
   document.getElementById("btn-copy-prompt").addEventListener("click", async () => {
     try {

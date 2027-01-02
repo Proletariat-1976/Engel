@@ -38,7 +38,7 @@ _GOV = {'helfen':'dat','unterstützen':'akk','antworten':'dat','folgen':'dat','d
 
 @lru_cache(maxsize=4096)
 def _lookup(lemma, gender=''):
-    for root in (paths.LEXICONS_DIR,):
+    for root in (paths.LEXICONS_DIR, paths.ASSETS_DIR/'build/output'):
         path = root/'de-replacements.db'
         if not path.is_file():
             continue

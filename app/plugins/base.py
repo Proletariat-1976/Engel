@@ -476,8 +476,17 @@ class LanguagePlugin(ABC):
         """Whether this entry warrants an independent form_drill card."""
 
     @abstractmethod
-    def form_drill_speech(self, entry: EntryItem) -> str:
-        """Local TTS prompt for the full paradigm. Only expose after reveal."""
+    def _form_drill_readings(self, entry: EntryItem) -> tuple[str, list[str]]:
+        """Base pronunciation and one reading per answer field, in prompt order."""
+
+    def form_drill_speech(self, entry: EntryItem, form_index: int | None = None) -> str:
+        """Read one zero-based field for a clue, or the full paradigm for feedback."""
+        base, forms = self._form_drill_readings(entry)
+        if form_index is None:
+            return ', '.join([base, *forms]) + '.'
+        if not 0 <= form_index < len(forms):
+            raise ValueError('词形空位无效')
+        return forms[form_index]
 
     @abstractmethod
     def build_stage0_preview(

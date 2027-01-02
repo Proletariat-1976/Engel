@@ -73,7 +73,7 @@ def test_audio_requires_current_blind_prompt_and_survives_retry(client,monkeypat
     run=command(client,'start')
     ref=dict(lang='en',run_id=run['id'],question_id=run['question']['id'])
     path='/api/placement/audio'
-    def prepare(lang,text,kind):
+    def prepare(lang,text,kind,allow_system_fallback=False,engine_mode=None,settings=None):
         assert (lang,text,kind)==('en','house','word')
         return dict(lang='en',filename='local.wav')
     monkeypatch.setattr(client.app.state.audio,'prepare_audio',prepare)

@@ -106,13 +106,17 @@ class EnglishPlugin(LanguagePlugin):
             ]
         return []
 
-    def form_drill_speech(self, entry: EntryItem) -> str:
+    def _form_drill_readings(self, entry: EntryItem) -> tuple[str, list[str]]:
         base = entry.morphology.get('base') or entry.headword
         forms = [field['expected'] for field in self._get_form_drill_fields(entry)]
         # Isolated "read" defaults to /riːd/ even in the two past-tense slots.
         if base.casefold() == 'read':
             forms = ['red' if form.casefold() == 'read' else form for form in forms]
-        return ', '.join(part.strip() for form in [base, *forms] for part in form.split('/') if part.strip()) + '.'
+
+        def variants(form):
+            return ', '.join(part.strip() for part in form.split('/') if part.strip())
+
+        return variants(base), [variants(form) for form in forms]
 
     def build_stage0_preview(
         self, entry: EntryItem, root_entry: EntryItem | None = None

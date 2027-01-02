@@ -1,12 +1,14 @@
 import { api } from "./api.js";
 import { sound } from "./audio.js";
-import { displayGloss, displayTranslation, esc, openBookTools, openDictionaries } from "./catalog.js";
+import { renderBookshelfPanel, renderPendingUpgradeBanner } from "./bookshelf.js";
+import { displayGloss, displayTranslation, esc } from "./catalog.js";
 import { coverMarkup, bindEpigraph } from "./cover.js";
 import { openCoverScope } from "./cover-scope.js";
 import { bindComparisons } from "./lexicon.js";
+import { clearOnboardingWizard, readOnboardingWizard, renderOfficialShelvingWizard, renderWelcomeScreen } from "./onboarding.js";
 import { bindRootLinks, rootBrowser } from "./roots.js";
 import { bindLookup } from "./lookup.js";
-import { bindPager, bindRemoval, bindIndex } from "./library.js";
+import { bindPager, bindIndex } from "./library.js";
 import { inComposition } from "./answer-input.js";
 import { applyTypography } from "./typography.js";
 import { state, timer, nav, copyTextToClipboard, showToast, normalizeTheme, applyTheme, setActiveNav, openModal, insertAtCursor, currentPluginMeta, hasUnsavedCaptureDraft, buildSpecialCharMap, getDigitKey, getNumpadDigitKey, isEnterKey, LIFECYCLE_LABELS, tagLabel, reviewModes, editDailyPlan, makeEmptyContext, editableBook, promptCustomFamiliarity, openAddContextModal } from "./shared.js";
@@ -82,7 +84,10 @@ async function renderCover() {
   const reqLang = state.currentLang;
   const vp = document.getElementById("viewport");
   try {
-    const data = await api.getCover(reqLang);
+    const [data, onboarding] = await Promise.all([
+      api.getCover(reqLang),
+      api.getOnboardingState().catch(() => null),
+    ]);
     state.version = data.version;
     if (seq !== state.viewSeq || reqLang !== state.currentLang) return;
     sound.setStatus(data.audio_status);
@@ -95,7 +100,14 @@ async function renderCover() {
     renderTopbarLangSwitcher();
 
     const s = data.queue_summary;
-    vp.innerHTML = coverMarkup(data, currentPluginMeta().display_name, reviewModes);
+    vp.innerHTML = coverMarkup(data, currentPluginMeta().display_name, reviewModes, onboarding);
+    if (onboarding?.pending_upgrade) {
+      renderPendingUpgradeBanner(vp.querySelector('#cover-upgrade-banner'), onboarding.pending_upgrade, {
+        openModal,
+        showToast,
+        onChanged: () => renderCover(),
+      });
+    }
     const isCurrent = () => seq === state.viewSeq && reqLang === state.currentLang;
     const manage = () => renderLibrary(true);
     const choose = () => openCoverScope({lang:reqLang, openModal, refresh:renderCover, manage, isCurrent, showToast});
@@ -160,8 +172,7 @@ function editBook(book, reload) {
           enabled:form.elements.enabled.checked,level:form.elements.level.value,study_mode:form.elements.study_mode?.value});
         if (!body.contains(form) || lang !== state.currentLang) return;
         close();
-        state.captureBook = id;
-        reload(id, form.elements.title.value.trim());
+        reload(id, form.elements.title.value.trim(), form.elements.study_mode?.value);
       } catch (err) { showToast(err.message); }
       finally { delete form.dataset.busy; }
     };
@@ -175,80 +186,37 @@ function editBook(book, reload) {
 
 function renderShelf(catalog, seq) {
   const el = document.getElementById('book-shelf');
-  const {books} = catalog;
-  const reload = (book = state.libBook) => {
+  const reload = (book = state.libBook, showShelf = !el.hidden) => {
     if (seq !== state.viewSeq) return;
     if (state.libBook !== book) state.libLevel = state.libQuery = '';
     state.libSelection = '';
     state.libBook = book;
     state.libOffset = 0;
-    renderLibrary();
+    renderLibrary(showShelf);
   };
-  const picked = new Set([...el.querySelectorAll('[data-pick]:checked')].map(x=>x.value));
-  el.innerHTML = `
-    <div class="toolbar"><strong>管理词书</strong><div class="toolbar-group">
-      <button class="text-btn" id="btn-dictionaries">离线词典</button>
-      <button class="text-btn accent" data-new>＋ 新建词书</button>
-      <button class="text-btn" data-practice>自由训练</button>
-      <button class="btn btn-sm" data-study>开始训练 →</button>
-    </div></div>
-    <div class="book-note">左侧勾选用于移除；右侧训练开关和等级决定出题范围。相同义项共享学习进度。</div>
-    <div class="toolbar"><label class="checkbox-row"><input type="checkbox" data-select-all>全选可移除词书</label>
-      <button type="button" class="btn btn-sm btn-danger" data-bulk-remove disabled>移除所选</button></div>
-    ${books.map(b => `<div class="shelf-row" data-book="${esc(b.id)}">
-      <label class="shelf-title">${b.kind !== 'personal' ? `<input type="checkbox" data-pick value="${esc(b.id)}" ${picked.has(b.id)?'checked':''}>` : '<span class="book-fixed">保留</span>'}
-        ${esc(b.title)}${b.study_mode==='recognition' ? ' · 认读' : ''}</label>
-      <label class="checkbox-row"><input type="checkbox" role="switch" data-training ${b.enabled ? 'checked' : ''} aria-label="${esc(b.title)} 参加训练">训练</label>
-      <span class="book-note">已练 ${b.studied} / ${b.total}</span>
-      <select class="inline-select" aria-label="${esc(b.title)} 训练等级">${levelOptions(b.level)}</select>
-      <button class="text-btn" data-browse>查看 ${b.total} 词</button>
-      <button class="text-btn" data-exchange>导出与补全</button>
-      ${editableBook(b) ? '<button class="text-btn" data-edit>编辑</button>' : ''}
-      ${b.source ? `<div class="book-note shelf-source">${esc(b.source)}</div>` : ''}
-    </div>`).join('')}`;
-  bindRemoval(el,books,state.currentLang,openModal,ids=>{
-    if (seq !== state.viewSeq) return;
-    if (ids.includes(state.captureBook)) state.captureBook = '';
-    showToast(`已移除 ${ids.length} 本词书，学习进度保留`);
-    reload(ids.includes(state.libBook) ? '' : state.libBook);
-  },showToast);
-  const personal = books.find(b=>b.kind==='personal');
-  const personalButton = document.getElementById('lib-personal');
-  personalButton.disabled = !personal;
-  personalButton.textContent = personal?.title || '个人词本';
-  personalButton.onclick = ()=>{
-    state.libLevel = state.libQuery = '';
-    reload(personal.id);
-  };
-  el.querySelector('[data-new]').onclick = () => editBook(null,reload);
-  el.querySelector('#btn-dictionaries').onclick = () => openDictionaries(state.currentLang, openModal, showToast);
-  el.querySelector('[data-study]').onclick = () => startStudy(false);
-  el.querySelector('[data-practice]').onclick = () => renderPractice(state.libBook === 'unfiled' ? '' : state.libBook);
-  el.querySelectorAll('[data-book]').forEach((row,i) => {
-    const book = books[i];
-    const toggle = row.querySelector('[data-training]');
-    const level = row.querySelector('select');
-    toggle.onchange = level.onchange = async () => {
-      toggle.disabled = level.disabled = true;
-      try {
-        await api.saveBook({id:book.id,title:book.title,lang:book.lang,level:level.value,enabled:toggle.checked});
-        book.enabled = Number(toggle.checked); book.level = level.value;
-        if (seq === state.viewSeq) {
-          showToast(toggle.checked ? `已启用 · ${level.selectedOptions[0].text}` : '已暂停，学习进度保留');
-          await refreshLibraryList(seq);
-        }
-      } catch(err) { toggle.checked = !!book.enabled; level.value = book.level; showToast(err.message); }
-      finally { toggle.disabled = level.disabled = false; }
-    };
-    row.querySelector('[data-browse]').onclick = () => reload(book.id);
-    row.querySelector('[data-exchange]').onclick = () => openBookTools(book, openModal, showToast, copyTextToClipboard);
-    row.querySelector('[data-edit]')?.addEventListener('click',() => editBook(book,reload));
+  renderBookshelfPanel({
+    el,
+    catalog,
+    lang: state.currentLang,
+    seq,
+    getViewSeq: () => state.viewSeq,
+    state,
+    levelOptions,
+    editBook,
+    reload,
+    refreshLibraryList,
+    startStudy,
+    renderPractice,
+    openModal,
+    showToast,
   });
 }
 
 function manageMembership(item,seq) {
   const books = state.books.filter(editableBook);
-  openModal(`归入词书 · ${item.entry.headword}`,`<div class="book-note">所选词书使用同一份学习记录。移出最后一本词书后可从「未归类」找回。</div>
+  const fixed = state.books.filter(b => !editableBook(b) && item.book_ids.includes(b.id));
+  openModal(`归入词书 · ${item.entry.headword}`,`<div class="book-note">收藏到个人词本或自建词书，共享已有学习记录。移出最后一本词书后可从「未归类」找回。</div>
+    ${fixed.length ? `<p class="book-note">原册：${fixed.map(b=>esc(b.title)).join('、')}（保留原册归属）</p>` : ''}
     ${books.map(b => `<label class="checkbox-row"><input type="checkbox" ${item.book_ids.includes(b.id)?'checked':''}>${esc(b.title)}</label>`).join('')}
     <button class="btn btn-primary btn-sm" data-close>完成</button>`,(body,close)=>{
       body.querySelector('[data-close]').onclick = close;
@@ -279,8 +247,8 @@ async function renderLibrary(manage = false) {
     <div class="page-wrap folio-library">
       <section class="dictionary">
       <div class="toolbar">
-        <div class="toolbar-group">
-          <h2>${esc(meta.display_name)} 词库</h2>
+        <h2>${esc(meta.display_name)} 词库</h2>
+        <div class="toolbar-group" id="lib-filters" ${manage ? 'hidden' : ''}>
           <select id="lib-book" class="inline-select" aria-label="筛选词书"></select>
           <select id="lib-level" class="inline-select" aria-label="筛选词条等级">${levelOptions(state.libLevel)}</select>
           <input id="lib-search" type="search" aria-label="${searchLabel}" class="input" value="${esc(state.libQuery)}" placeholder="${searchLabel}…">
@@ -291,11 +259,11 @@ async function renderLibrary(manage = false) {
         </div>
         <div class="toolbar-group"><button class="text-btn accent" id="lib-roots">词根族谱</button>
           <button class="text-btn accent" id="lib-audit">学习诊断</button>
-          <button class="text-btn accent" id="lib-manage" aria-expanded="${manage}" aria-controls="book-shelf">管理词书</button>
+          <button class="btn btn-sm btn-primary" id="lib-manage" aria-expanded="${manage}" aria-controls="book-shelf">${manage ? '返回词条' : '我的书架 · 管理词书'}</button>
           <button class="btn btn-sm" id="lib-personal" disabled>个人词本</button></div>
       </div>
       <aside ${manage ? '' : 'hidden'} id="book-shelf" class="book-shelf">正在读取词书…</aside>
-      <div class="folio-grid">
+      <div class="folio-grid" ${manage ? 'hidden' : ''}>
         <section class="folio-index" aria-label="词目索引">
           <div class="folio-range"><strong id="lib-range" aria-live="polite">正在读取…</strong><span>浏览不改变训练范围</span>
             <div class="index-voice">${sound.voicePicker(state.currentLang)}</div></div>
@@ -323,6 +291,9 @@ async function renderLibrary(manage = false) {
   const shelf = vp.querySelector('#book-shelf');
   vp.querySelector('#lib-manage').onclick = e=>{
     shelf.hidden = !shelf.hidden;
+    vp.querySelector('.folio-grid').hidden = !shelf.hidden;
+    vp.querySelector('#lib-filters').hidden = !shelf.hidden;
+    e.currentTarget.textContent = shelf.hidden ? '我的书架 · 管理词书' : '返回词条';
     e.currentTarget.setAttribute('aria-expanded',String(!shelf.hidden));
   };
   vp.querySelector('#lib-book').onchange = e => {
@@ -898,7 +869,25 @@ Object.assign(nav, {
 
 async function init() {
   sound.onError = (msg) => showToast(msg);
-  sound.initReadingControls();
+  sound.initReadingControls(async voice => {
+    const saved = await api.saveSettings({...state.settings, english_voice:voice});
+    state.settings.english_voice = saved.english_voice;
+    sound.configure(state.settings);
+  });
+  let onboarding = null;
+  try {
+    onboarding = await api.getOnboardingState();
+  } catch {
+    onboarding = null;
+  }
+  if (onboarding && (onboarding.state === 'corrupted' || onboarding.needs_onboarding)) {
+    applyTheme('paper');
+    document.body.dataset.onboarding = onboarding.state;
+    bindGlobalEvents();
+    renderWelcomeScreen({ onboarding, openModal, showToast });
+    return;
+  }
+  delete document.body.dataset.onboarding;
   try {
     state.settings = await api.getSettings();
     sound.muted = state.settings.muted;
@@ -915,6 +904,37 @@ async function init() {
   }
   bindGlobalEvents();
   renderTopbarLangSwitcher();
+  const wizard = readOnboardingWizard();
+  if (wizard?.step === 'shelve') {
+    const wizLang = wizard.lang || state.currentLang;
+    state.currentLang = wizLang;
+    renderTopbarLangSwitcher();
+    await renderOfficialShelvingWizard({
+      lang: wizLang,
+      showToast,
+      onFinish: (goStudy = false) => {
+        clearOnboardingWizard();
+        return goStudy ? startStudy(false) : renderCover();
+      },
+      onPlacement: () => {
+        clearOnboardingWizard();
+        renderPlacement();
+      },
+      onLangChanged: (nextLang) => {
+        state.currentLang = nextLang;
+        if (state.settings) {
+          state.settings.current_lang = nextLang;
+          state.settings.active_langs = [nextLang];
+        }
+        renderTopbarLangSwitcher();
+      },
+      onManageBooks: () => {
+        clearOnboardingWizard();
+        renderLibrary(true);
+      },
+    });
+    return;
+  }
   await renderCover();
 }
 

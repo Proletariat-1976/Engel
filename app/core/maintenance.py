@@ -211,6 +211,7 @@ def storage_status(db: DatabaseManager) -> dict[str, Any]:
 
     shared_dir = _shared_backups_dir(db)
     return {
+        "data_dir": str(db.user_db_path.parent),
         "databases": databases,
         "db_total_bytes": db_total_bytes,
         "db_total_mb": round(db_total_bytes / (1024 * 1024), 2),

@@ -2,6 +2,8 @@
 import base64
 import io
 import json
+import hashlib
+import os
 from zipfile import ZipFile, ZIP_DEFLATED
 
 import pytest
@@ -86,17 +88,54 @@ def test_cross_book_late_install_aliases_slot_recheck_and_uninstall(db):
     assert db.get_card(card.card_id) == card
 
 
+def test_cross_book_missing_usage_waits_for_matching_definition(db):
+    a, b = db.save_book('en','B1'), db.save_book('en','C1')
+    eid, = install(db,a,packet('B1',[word('rough')],[]))['created_ids']
+    before = db.get_card_by_entry('custom',eid,'concept_recall')
+    g = group('brutal','rough')
+    missing = dict(ref('rough'),usage_id='add_233')
+    g['members'][1]['member_ref'] = missing
+    data = packet('C1',[word('brutal')],[g])
+    result = install(db,b,data)
+    assert result['imported_count'] == 1 and 'rough' in result['warnings'][0]['headword_hint']
+    assert not members(db.relations,'brutal') and not members(db.relations,'rough')
+    assert db.relations.export_book('C1')[0]['members'][1]['member_ref'] == missing
+    assert not db.relations.checks_for(db.get_entry('custom',eid).contexts[0].id)
+    assert install(db,b,data)['imported_count'] == 0
+    assert db.get_card_by_entry('custom',eid,'concept_recall') == before
+    # A relation-only revision supplies no ownership boundary; keep strict checks.
+    with pytest.raises(ValueError, match='usage_id'):
+        install(db,b,packet('C1',[],[g],'2'))
+
+    # Simulate a later definition update, without reimporting the advanced book.
+    entry = db.get_entry('custom',eid).model_dump(exclude={'contexts'})
+    extra = entry['extra_fields']
+    extra['usages'].append(dict(id='add_233',pos='adj.',gloss_zh='粗暴的'))
+    with db.study_transaction() as c:
+        db.relations.attach(c)
+        catalog._replace_fields(c,entry,{'extra_fields':extra})
+        db.relations.refresh(c,['en.rough'])
+    assert db.relations.groups_for(missing)[0]['cluster_id'] == 'g'
+    assert not members(db.relations,'rough')
+    assert db.get_card_by_entry('custom',eid,'concept_recall') == before
+
+
 def test_same_source_two_installations_and_multiple_sources_per_book(db):
-    a,b = db.save_book('en','A'), db.save_book('en','B')
+    a,b,c = db.save_book('en','A'), db.save_book('en','B'), db.save_book('en','C')
     p = packet('src',[word('bank'), word('edge')],[group('bank','edge')])
     install(db,a,p)
     install(db,b,p)
-    install(db,b,packet('other',[word('shore')],[group('bank','shore',cid='g2')]))
+    # 1.2.0 enforces one .vbook source per book; cross-source mixing must be rejected.
+    with pytest.raises(ValueError,match='不能混装'):
+        install(db,b,packet('other',[word('shore')],[group('bank','shore',cid='g2')]))
+    install(db,c,packet('other',[word('shore')],[group('bank','shore',cid='g2')]))
     db.delete_book(a)
     assert len(db.relations.groups_for(ref('bank'))) == 2
     install(db,b,packet('src',p[1],[],'2'))
     assert members(db.relations) == ['en.bank','en.shore']
     db.delete_book(b)
+    assert not members(db.relations)
+    db.delete_book(c)
     assert not members(db.relations)
 
 
@@ -122,8 +161,11 @@ def test_skipped_and_blocked_senses_cannot_publish_groups(db):
     install(db,book,p,selections={'1':[]},fingerprint=fp)
     assert not members(db.relations)
     bad = dict(word('bank'),gloss_zh='另一义项')
-    result = install(db,book,packet('src',[bad,word('edge')],p[2]))
-    assert result['blocked_count'] == 1 and not members(db.relations)
+    update = packet('src',[bad,word('edge')],p[2])
+    assert catalog.preview(db,'','en',book_id=book,decoded=update)['blocked_count'] == 1
+    with pytest.raises(ValueError, match='整册更新已停止'):
+        install(db,book,update)
+    assert not members(db.relations)
 
 
 def test_revision_member_index_parent_and_user_overlay(tmp_path):
@@ -175,7 +217,9 @@ def test_course_replacement_invalidates_prior_lock_and_preserves_edited_entry(db
     assert db.get_entry('custom',eid).ipa == '' and db.relations.entry_is_protected('en.bank')
 
 
-def test_real_http_roundtrip_and_profile_restore(db,tmp_path):
+def test_real_http_roundtrip_and_profile_restore(db,tmp_path,monkeypatch):
+    from app.audio.manager import AudioManager
+    monkeypatch.setattr(AudioManager,'prewarm_words',lambda *args,**kwargs:0)
     book = db.save_book('en','A')
     data = packet('network',[word('bank'),word('edge')],[group('bank','edge')])
     app = create_app(db,session_token='local-only')
@@ -210,7 +254,9 @@ def test_removal_rejoin_and_deletion_refresh_neighbors(db):
     ctx = db.get_entry('custom',bank).contexts[0]
     db.set_membership(book,'custom',edge,False)
     assert not db.relations.checks_for(ctx.id) and not members(db.relations,'edge')
-    db.set_membership(book,'custom',edge,True)
+    with pytest.raises(ValueError, match='不接受新增'):
+        db.set_membership(book,'custom',edge,True)
+    db.set_membership('personal_en','custom',edge,True)
     assert db.relations.checks_for(ctx.id)[0]['candidate']=='edge'
     db.delete_custom_entry(edge)
     assert not db.relations.checks_for(ctx.id) and not members(db.relations,'edge')
@@ -219,13 +265,14 @@ def test_removal_rejoin_and_deletion_refresh_neighbors(db):
 
 def test_stale_version_and_conflicting_second_group_roll_back_both_files(db):
     book = db.save_book('en','A')
+    book2 = db.save_book('en','B')
     words = [word('bank'),word('edge')]
     install(db,book,packet('src',words,[group('bank','edge',version=2)],'2'))
     with pytest.raises(ValueError,match='版本倒退'):
         install(db,book,packet('src',words,[],'1'))
     bad = dict(group('bank','shore'),kind='Family',condition='')
     with pytest.raises(ValueError,match='冲突'):
-        install(db,book,packet('other',[word('shore')],[group('bank','shore',cid='new'),bad]))
+        install(db,book2,packet('other',[word('shore')],[group('bank','shore',cid='new'),bad]))
     assert members(db.relations) == ['en.bank','en.edge']
     assert not db.relations.export_book('other') and not db.find_by_sense_uid('en','en.shore')
     assert db.relations.source_for_book(book)=='src'
@@ -399,6 +446,8 @@ def test_network_only_update_and_scope_are_immediate(db):
     assert not members(db.relations) and not db.relations.checks_for(entry.contexts[0].id)
 
 
+
+
 def test_cross_book_candidates_do_not_leak_via_old_notes(db):
     from app.core.practice import PracticeAction,Question
     from app.core.usages import for_context
@@ -431,7 +480,9 @@ def test_explicit_upgrade_rejects_shared_and_changed_definitions(db):
     item['extra_fields']['usages'][0]['cue_tag']='美式'
     newer = packet('A',[item],[],'2')
     eid, = install(db,a,old)['created_ids']
-    assert install(db,a,newer)['blocked_count']==1
+    assert catalog.preview(db,'','en',book_id=a,decoded=newer)['blocked_count']==1
+    with pytest.raises(ValueError, match='整册更新已停止'):
+        install(db,a,newer)
     db.set_membership(b,'custom',eid,True)
     with pytest.raises(ValueError,match='不允许覆盖'):
         install(db,a,newer,previous=old)
@@ -462,6 +513,8 @@ def test_upgrade_cannot_retire_an_open_turn(db):
     with pytest.raises(ValueError,match='正在作答'):
         install(db,book,packet('A',[item],[],'3'),previous=second)
     assert ctx in db.get_entry('custom',eid).contexts
+
+
 
 
 def _forbid_full_rebuild(monkeypatch):
@@ -508,7 +561,9 @@ def test_incremental_mutators_preserve_clean_projection(db, monkeypatch):
     _assert_init_skips_rebuild(db, monkeypatch)
 
     # create_custom_entry
-    extra, _ = db.create_custom_entry(word('shore', 'Walk on the ___.'), book_id=a)
+    with pytest.raises(ValueError, match='不接受新增'):
+        db.create_custom_entry(word('shore', 'Walk on the ___.'), book_id=a)
+    extra, _ = db.create_custom_entry(word('shore', 'Walk on the ___.'), book_id='personal_en')
     _assert_init_skips_rebuild(db, monkeypatch)
 
     # add_extra_context
@@ -530,8 +585,10 @@ def test_incremental_mutators_preserve_clean_projection(db, monkeypatch):
     assert any(m['profile'] == 'updated profile' for m in db.relations.groups_for(ref('bank'))[0]['members'])
 
     # set_membership
-    db.set_membership(a, 'custom', edge, True)
-    db.set_membership(a, 'custom', edge, False)
+    with pytest.raises(ValueError, match='不接受新增'):
+        db.set_membership(a, 'custom', edge, True)
+    db.set_membership('personal_en', 'custom', edge, True)
+    db.set_membership('personal_en', 'custom', edge, False)
     _assert_init_skips_rebuild(db, monkeypatch)
 
     # delete_custom_entry

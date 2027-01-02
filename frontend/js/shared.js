@@ -229,7 +229,6 @@ export function currentPluginMeta() {
 
 export function hasUnsavedCaptureDraft() {
   if (state.view !== "capture") return false;
-  if (document.getElementById('imp-raw-text')?.dataset.package) return true;
   const fields = ["imp-raw-text", "imp-words", "cap-headword", "cap-gloss-zh"];
   return fields.some((id) => {
     const el = document.getElementById(id);
@@ -444,7 +443,7 @@ export function makeEmptyContext(tier = 0) {
   };
 }
 
-export const editableBook = b => ['personal','custom'].includes(b.kind);
+export const editableBook = b => b.can_capture === true;
 
 // ---------------------------------------------------------------------------
 // Shared Modals

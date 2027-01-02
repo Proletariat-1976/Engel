@@ -13,6 +13,7 @@
 *.vbook
 !wordbooks/*.vbook
 *.vprofile
+!tests/fixtures/v111_baseline.vprofile
 /demo/
 /output/
 /restored/

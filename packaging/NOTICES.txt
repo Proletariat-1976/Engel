@@ -1,5 +1,5 @@
 Additional third-party notices for the Windows portable build
-See also runtime/LICENSE.txt, COMPONENTS.txt, THIRD_PARTY.md and frontend/css/GentiumPlus-OFL.txt.
+See also runtime/LICENSE.txt, COMPONENTS.txt and THIRD_PARTY.md.
 
 Microsoft.Web.WebView2 1.0.3856.49 (SDK assemblies and WebView2Loader)
 https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3856.49/License
@@ -106,6 +106,11 @@ symbol-es6 — Copyright (c) 2017-2018 Rousan Ali
 Additional MIT notice for proxy_tools (METADATA; upstream BSD above):
 Copyright (c) 2013 Armin Ronacher
 Copyright (c) 2014 Jonathan Tushman
+
+Also for the espeakng-loader wrapper in the private audio edition only:
+https://github.com/thewh1teagle/espeakng-loader/blob/main/LICENSE
+Copyright (c) 2025 thewh1teagle
+The bundled eSpeak NG engine is separate; see THIRD_PARTY.md.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

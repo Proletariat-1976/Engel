@@ -39,6 +39,10 @@ class PracticeRef(BaseModel):
     index: int = Field(ge=0, lt=50)
 
 
+class PracticeAudioReq(PracticeRef):
+    form_index: int | None = Field(default=None, ge=0, strict=True)
+
+
 class PracticeAction(PracticeRef):
     action: Literal['hint', 'answer', 'reveal', 'preview']
     answers: list[str] = Field(default_factory=list)
@@ -470,10 +474,15 @@ class Practice:
                 raise ValueError('练习语种已变化')
             return hidden_forms(question.entry, question.context)
 
-    def audio_target(self, req):
+    def audio_target(self, req: PracticeAudioReq):
         # Keep the spelling server-side and release the lock before synthesis.
         with self._lock:
-            entry = self._question(req).entry
+            question = self._question(req)
+            entry = question.entry
+            if req.form_index is not None:
+                if question.mode != 'forms':
+                    raise ValueError('当前练习不是形态专项')
+                return entry.lang, registry.get(entry.lang).form_drill_speech(entry, req.form_index)
             return entry.lang, entry.headword
 
     def action(self, req):

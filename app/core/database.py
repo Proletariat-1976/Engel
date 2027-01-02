@@ -967,7 +967,7 @@ class DatabaseManager(BookStore):
         with (nullcontext(connection) if connection is not None else self._connect_user(write=True)) as conn:
             with (self.relations.preserving_clean(conn) if connection is None and self.relations else nullcontext()):
                 lang = str(payload.get('lang') or '').strip()
-                target = self.target_book(conn, lang, book_id)
+                target = self.target_book(conn, lang, book_id, capture=True)
                 entry, card = self._create_book_entry(conn, target, payload, skip_stage0, allow_pending)
                 if connection is None:
                     self.relations.refresh(conn, [entry.sense_uid])

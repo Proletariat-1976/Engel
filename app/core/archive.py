@@ -22,6 +22,7 @@ MAX_EXPANDED = 2 << 30
 MAX_LINE = 32 << 20
 FORMAT = 'engel.profile/1'
 LEGACY_FORMATS = frozenset({'vissarionovich.profile/1'})
+SUPPORTED_SCHEMAS = frozenset({5, 6, 7})
 PLACEMENT_TABLES = ('placement_runs', 'placement_items', 'placement_pending', 'placement_changes')
 # Logical names and columns always come from this application and a local schema.
 TABLES = {
@@ -100,7 +101,7 @@ def _restore_tables(db,z):
         raise ValueError('文件清单不符合档案格式')
     meta = json.loads(z.read('manifest.json'))
     version = meta['schema']
-    if meta['format'] not in {FORMAT, *LEGACY_FORMATS} or type(version) is not int or version not in (5,6,SCHEMA_VERSION):
+    if meta['format'] not in {FORMAT, *LEGACY_FORMATS} or type(version) is not int or version not in (SUPPORTED_SCHEMAS | {SCHEMA_VERSION}):
         raise ValueError('不支持此档案版本或缺少数据')
     # Older archives lack all placement data. The network is likewise all or none.
     schema = TABLES.copy()

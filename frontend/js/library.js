@@ -88,6 +88,36 @@ function personalEditor(item, openModal, reload, notify) {
   });
 }
 
+function editBookEntry(item, books, openModal, refresh, notify) {
+  const e = item.entry, extra = e.extra_fields || {};
+  const english = extra.bridge_lang === 'en';
+  const readings = extra.usages || [{id:'', pos:e.pos, gloss_en:extra.gloss_en, gloss_zh:e.gloss_zh}];
+  const gloss = u => (english ? u.gloss_en : u.gloss_zh) || '';
+  const titles = books.filter(b => item.book_ids.includes(b.id)).map(b => esc(b.title));
+  openModal(`修订词条 · ${e.headword}`, `<form class="book-form">
+    <p class="book-note">修改会同步到 ${titles.join('、')}。保留学习进度，词书升级时优先保留手改内容。</p>
+    ${readings.map((u,i)=>`<label>${i+1}. ${esc(u.pos)} · ${english?'英语':'中文'}释义<input class="input" data-reading required value="${esc(gloss(u))}"></label>`).join('')}
+    <label>音标<input class="input" name="ipa" value="${esc(e.ipa)}"></label>
+    <button class="btn btn-primary btn-sm">保存修订</button></form>`, (body,close)=>{
+    const form = body.querySelector('form');
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const patch = {}, edits = Object.create(null);
+      form.querySelectorAll('[data-reading]').forEach((input,i)=>{
+        if (input.value.trim() !== gloss(readings[i])) edits[readings[i].id] = input.value.trim();
+      });
+      if (Object.keys(edits).length) patch.bridge_edits = edits;
+      if (form.elements.ipa.value.trim() !== (e.ipa || '')) patch.ipa = form.elements.ipa.value.trim();
+      if (!Object.keys(patch).length) return close();
+      form.inert = true;
+      try {
+        await api.reviseEntry(e.id, patch);
+        if (form.isConnected) { close(); refresh(); }
+      } catch (err) { form.inert = false; notify(err.message); }
+    };
+  });
+}
+
 function recognitionEditor(item, book, openModal, refresh, notify) {
   const contexts = item.entry.contexts.filter(c=>item.scopes[c.id]===book.id);
   openModal(`编辑认读例句 · ${book.title}`, `<div class="book-form">${contexts.map((c,i)=>`<form class="book-form" data-example="${i}">
@@ -122,6 +152,9 @@ export function bindIndex(items, books, sound, openModal, refresh, notify, activ
         !e.provenance?.book_uid && !e.extra_fields?.usages?.length) {
       slot.insertAdjacentHTML('beforeend','<button class="text-btn accent" data-personal-edit>编辑词条</button>');
       slot.querySelector('[data-personal-edit]').onclick = ()=>personalEditor(item,openModal,refresh,notify);
+    } else if (e.entry_source === 'custom' && books.some(b => item.book_ids.includes(b.id) && ['official','external'].includes(b.origin))) {
+      slot.insertAdjacentHTML('beforeend','<button class="text-btn accent" data-book-edit>修订词条</button>');
+      slot.querySelector('[data-book-edit]').onclick = ()=>editBookEntry(item,books,openModal,refresh,notify);
     }
     for (const book of books.filter(b=>b.study_mode==='recognition' && e.contexts.some(c=>item.scopes[c.id]===b.id))) {
       const btn = document.createElement('button');

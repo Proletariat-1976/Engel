@@ -152,3 +152,38 @@ html:not([data-theme=paper]) .engraving img { filter:brightness(.83) saturate(.9
   .leaf .quote-translation { margin-top:.7em; line-height:1.65 }
   .cover-foot { padding:.55em 0 }
 }
+
+/* Stage 5: Welcome / Onboarding / Recovery / Bookshelf banners */
+body[data-onboarding] .topbar-nav,
+body[data-onboarding] .reader-tools { visibility:hidden; pointer-events:none }
+.cover-banner-slot { width:95%; margin:12px auto 0 }
+.welcome-screen {
+  min-height:calc(100vh - 96px); display:flex; align-items:center; justify-content:center;
+  padding:clamp(24px,6vh,64px) 16px;
+}
+.welcome-card {
+  width:min(100%,540px); padding:clamp(24px,4vw,42px);
+  background:var(--surface); border:1px solid var(--rule); border-radius:8px; text-align:center;
+}
+.welcome-epigraph {
+  font:italic 1.05rem Georgia,'Times New Roman',serif; color:var(--main); letter-spacing:.08em; margin-bottom:6px;
+}
+.welcome-title {
+  margin:0 0 10px; font:600 clamp(2.2rem,5vw,3.2rem)/1.15 Georgia,'Times New Roman','Engel Folio',serif;
+  letter-spacing:-.02em; color:var(--text);
+}
+.welcome-sub { margin:0 0 22px; color:var(--muted); line-height:1.65; font-size:.96rem }
+.welcome-actions { display:flex; flex-direction:column; gap:10px; align-items:stretch; max-width:340px; margin:0 auto }
+.welcome-card .step-card { text-align:left }
+.onboarding-banner {
+  padding:12px 14px; border-radius:6px; border:1px solid var(--rule);
+  background:var(--surface); text-align:left; font-size:.92rem; line-height:1.6;
+}
+.onboarding-banner.warn { border-color:var(--warn, #b45309) }
+.onboarding-banner.danger { border-color:var(--err, #b91c1c) }
+.legacy-cmd-list {
+  margin:6px 0; padding:8px 10px; border-radius:4px; background:var(--bg);
+  border:1px solid var(--rule); font-size:.84rem; overflow-wrap:anywhere; text-align:left;
+}
+.legacy-cmd-row + .legacy-cmd-row { margin-top:4px }
+.shelf-official-box .official-list { max-height:240px; overflow:auto }

@@ -58,11 +58,17 @@ function plan(s, mode) {
   </section>`;
 }
 
-export function coverMarkup(data, language, modes) {
+export function coverMarkup(data, language, modes, onboarding = null) {
   const {books, studied} = data.reading;
   const s = data.queue_summary;
   const start = !data.scope_count ? '选择词书' : studied || s.ready_stage0 || s.introduced_today ? '继续学习' : '开始学习';
-  return `<div class="frontispiece">
+  const emptyNote = data.total_entries === 0
+    ? (onboarding?.state === 'cleared_books'
+      ? '<div class="book-note" style="margin-top:6px">当前词书已清空（历史记录保留）。可到「管理词书」重新上架或导入词书。</div>'
+      : '<div class="book-note" style="margin-top:6px">当前词库为空。可到「管理词书」上架官方词书或导入 .vbook，也可以从备份恢复进度。</div>')
+    : '';
+  return `<div id="cover-upgrade-banner" class="cover-banner-slot"></div>
+  <div class="frontispiece">
     <section class="volume">
       <div class="cover-row">
         <div class="kicker">${esc(language)} <i>/</i> 训练范围</div>
@@ -80,6 +86,7 @@ export function coverMarkup(data, language, modes) {
         <button id="btn-placement" class="text-btn">水平测试与过筛</button>
         ${data.total_entries === 0 ? '<button id="cover-restore" class="text-btn">从旧版恢复进度</button>' : ''}
       </div>
+      ${emptyNote}
       <div class="reading-progress">
         <div class="cover-row">已练义项 · 当前范围<span><b>${number(studied)}</b> / ${number(data.scope_count)}</span></div>
         <progress aria-label="当前范围内已练义项" max="${data.scope_count || 1}" value="${studied}"></progress>

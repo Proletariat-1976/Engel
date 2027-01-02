@@ -162,6 +162,15 @@ class Typography(BaseModel):
     size: int = Field(default=17, ge=15, le=23)
 
 
+EnglishVoice = Literal[
+    'af_alloy', 'af_aoede', 'af_bella', 'af_heart', 'af_jessica', 'af_kore', 'af_nicole',
+    'af_nova', 'af_river', 'af_sarah', 'af_sky', 'am_adam', 'am_echo', 'am_eric',
+    'am_fenrir', 'am_liam', 'am_michael', 'am_onyx', 'am_puck', 'am_santa',
+    'bf_alice', 'bf_emma', 'bf_isabella', 'bf_lily', 'bm_daniel', 'bm_fable', 'bm_george', 'bm_lewis',
+]
+AudioEngineMode = Literal['auto', 'kokoro', 'system', 'external', 'off']
+
+
 class AppSettings(BaseModel):
     typography: Typography = Field(default_factory=Typography)
     library_page_size: Literal[5, 10, 20, 50, 100, 200] = 50
@@ -186,8 +195,21 @@ class AppSettings(BaseModel):
     audio_autoplay: bool = True
     muted: bool = False
     audio_speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    audio_volume: float = Field(default=1.0, ge=0.0, le=3.0)
     sfx_enabled: bool = True
     sfx_volume: float = Field(default=0.35, ge=0.0, le=1.0)
+    english_voice: EnglishVoice = 'af_heart'
+    audio_engine_en: AudioEngineMode = 'auto'
+    audio_engine_de: AudioEngineMode = 'auto'
+    wikimedia_enabled: bool = False
+    proxy_url: str = ""
+
+    def audio_engine_for(self, lang: str) -> AudioEngineMode:
+        if lang == 'en':
+            return self.audio_engine_en
+        if lang == 'de':
+            return self.audio_engine_de
+        return 'auto'
 
 
 class QuoteItem(BaseModel):
